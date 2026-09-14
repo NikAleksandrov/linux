@@ -471,6 +471,44 @@ int  vfmig_iova_bind_user_object(struct vfmig_iova_domain *dom,
 				 u8 kind, u64 fw_id, struct sg_table *sgt);
 
 /*
+ * Single-segment phys-address analog of vfmig_iova_bind_user_object(),
+ * for callers whose pages are not struct-page-backed (GPU/peer BAR
+ * memory reached via a dma-buf import) and so cannot walk sg_page().
+ * Binds exactly one physical range at the existing (kind, fw_id)
+ * placeholder's IOVA. @phys must be VFMIG_IOVA_GRANULE-aligned; @len
+ * is only used as a consistency check against the placeholder's own
+ * recorded length, not as the actual bind length. Returns 0, -ENOENT
+ * (no placeholder), -EINVAL (non-USER_PAGE / sibling-chained /
+ * length mismatch), -EBUSY (already bound), or a dma_iova_link/_sync
+ * errno (rolled back).
+ */
+int  vfmig_iova_bind_user_mmio_phys(struct vfmig_iova_domain *dom, u8 kind,
+				    u64 fw_id, phys_addr_t phys, size_t len,
+				    dma_addr_t *iova_out);
+
+/*
+ * GPU/peer dma-buf restore-side relocate: moves the physical page(s)
+ * a freshly-imported dma-buf's dma_buf_map_attachment() already
+ * eagerly mapped at @fresh_iova to the (KIND_MR, @mkey_index)
+ * placeholder's deterministic IOVA, via vfmig_iova_bind_user_mmio_phys().
+ * @final_iova_out: on success, the placeholder's IOVA -- the caller
+ * must fix up the umem's sgt (sg_dma_address) to this value.
+ */
+int  vfmig_iova_relocate_dmabuf_mr(struct vfmig_iova_domain *dom,
+				   u32 mkey_index, dma_addr_t fresh_iova,
+				   dma_addr_t *final_iova_out);
+
+/*
+ * Dump-side VA disambiguation: does @target_mkey_index's already-live
+ * MR resolve to the same physical memory as a throwaway probe dma-buf
+ * import that just landed at @probe_iova? Read-only.
+ */
+int  vfmig_iova_probe_dmabuf_mr(struct vfmig_iova_domain *dom,
+				u32 target_mkey_index, dma_addr_t probe_iova,
+				bool *match_out);
+
+
+/*
  * Rewind every per-slot bump cursor to its slot base (and per-slot
  * auto-key counters to 0) so the destination VF's probe re-claims the
  * replayed pages from the bottom of each slot in the same order the

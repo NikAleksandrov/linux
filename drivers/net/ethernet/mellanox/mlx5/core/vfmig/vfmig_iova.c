@@ -1583,6 +1583,239 @@ out_rollback:
 }
 EXPORT_SYMBOL(vfmig_iova_bind_user_object);
 
+/*
+ * Single-segment phys-address analog of vfmig_iova_bind_user_object(),
+ * for callers whose pages are not struct-page-backed (GPU/peer BAR
+ * memory reached via a dma-buf import) and so cannot walk sg_page().
+ * Binds exactly one physical range at the existing (kind, fw_id)
+ * placeholder's IOVA -- the placeholder must already exist (installed
+ * by vfmig_iova_replay_external() from a HOST_USER_PAGE wire record)
+ * and be a single-entry (non-sibling-chained) USER_PAGE placeholder.
+ * The bind length is always the placeholder's own recorded @len (the
+ * SAVE-side authoritative length); @len is only used as a consistency
+ * check against that recorded value, not as the actual dma_iova_link
+ * length.
+ *
+ * @phys must be VFMIG_IOVA_GRANULE-aligned.
+ *
+ * Returns 0 on success (*@iova_out set to the placeholder's IOVA), or:
+ *   -ENOENT no placeholder at (kind, fw_id)
+ *   -EINVAL non-USER_PAGE / non-external placeholder, sibling-chained
+ *           placeholder (multi-segment GPU/peer dma-buf MRs are not
+ *           supported by this entry point), or length mismatch
+ *   -EBUSY  placeholder already bound (double-bind)
+ *   <0      dma_iova_link/_sync failure (rolled back; placeholder
+ *           retained for retry)
+ */
+int vfmig_iova_bind_user_mmio_phys(struct vfmig_iova_domain *dom, u8 kind,
+				   u64 fw_id, phys_addr_t phys, size_t len,
+				   dma_addr_t *iova_out)
+{
+	struct vfmig_iova_page *placeholder;
+	u64 instance_key;
+	size_t aligned_len;
+	int err;
+
+	if (!dom || !iova_out || len == 0)
+		return -EINVAL;
+	if (!IS_ALIGNED(phys, VFMIG_IOVA_GRANULE))
+		return -EINVAL;
+	if (kind == VFMIG_HUOBJ_KIND_NONE || kind >= VFMIG_HUOBJ_KIND_NR)
+		return -EINVAL;
+
+	aligned_len = PAGE_ALIGN(len);
+	instance_key = VFMIG_HUOBJ_KEY(kind, fw_id);
+
+	mutex_lock(&dom->lock);
+
+	placeholder = vfmig_iova_user_index_lookup_locked(dom, instance_key);
+	if (!placeholder) {
+		err = -ENOENT;
+		goto out_unlock;
+	}
+	if (!placeholder->external || placeholder->slot != VFMIG_SLOT_USER_PAGE) {
+		dev_err_ratelimited(&dom->vf_pdev->dev,
+				    "vfmig_iova: vf %u bind_mmio_phys: kind=%u fw_id=0x%llx placeholder is not an external USER_PAGE entry (slot=%u external=%d)\n",
+				    dom->vf_id, kind,
+				    (unsigned long long)fw_id,
+				    placeholder->slot, placeholder->external);
+		err = -EINVAL;
+		goto out_unlock;
+	}
+	if (!placeholder->awaiting_bind) {
+		err = -EBUSY;
+		goto out_unlock;
+	}
+	if (vfmig_iova_user_index_next_sibling_locked(placeholder)) {
+		dev_err_ratelimited(&dom->vf_pdev->dev,
+				    "vfmig_iova: vf %u bind_mmio_phys: kind=%u fw_id=0x%llx placeholder has multiple siblings -- multi-segment GPU/peer dma-buf MRs are not supported by this entry point\n",
+				    dom->vf_id, kind, (unsigned long long)fw_id);
+		err = -EINVAL;
+		goto out_unlock;
+	}
+	if (aligned_len != placeholder->len) {
+		dev_warn_ratelimited(&dom->vf_pdev->dev,
+				     "vfmig_iova: vf %u bind_mmio_phys: kind=%u fw_id=0x%llx phys len %zu != placeholder len %zu\n",
+				     dom->vf_id, kind, (unsigned long long)fw_id,
+				     aligned_len, placeholder->len);
+		err = -EINVAL;
+		goto out_unlock;
+	}
+
+	err = dma_iova_link(vfmig_dom_dev(dom), &dom->arena, phys,
+			    vfmig_arena_off(dom, placeholder->iova),
+			    placeholder->len, DMA_BIDIRECTIONAL, 0);
+	if (err)
+		goto out_unlock;
+
+	err = dma_iova_sync(vfmig_dom_dev(dom), &dom->arena,
+			    vfmig_arena_off(dom, placeholder->iova),
+			    placeholder->len);
+	if (err) {
+		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
+				vfmig_arena_off(dom, placeholder->iova),
+				placeholder->len, DMA_BIDIRECTIONAL, 0);
+		goto out_unlock;
+	}
+
+	placeholder->awaiting_bind = false;
+	atomic_long_inc(&dom->awaiting_bind_hits);
+	*iova_out = placeholder->iova;
+	err = 0;
+
+out_unlock:
+	mutex_unlock(&dom->lock);
+	return err;
+}
+EXPORT_SYMBOL(vfmig_iova_bind_user_mmio_phys);
+
+/*
+ * GPU/peer dma-buf restore-side relocate: moves the physical page(s)
+ * that a freshly-imported dma-buf's dma_buf_map_attachment() already
+ * eagerly mapped at @fresh_iova (in the VF's ordinary default
+ * dma-iommu domain) to the (KIND_MR, @mkey_index) placeholder's
+ * deterministic IOVA in the vfmig arena. Unlike
+ * vfmig_iova_bind_user_object() / vfmig_iova_bind_user_mmio_phys(),
+ * which bind not-yet-DMA-mapped pages directly at the placeholder's
+ * IOVA, a dma-buf import has no such two-phase split -- the eager map
+ * already happened by the time this is called, so the physical page
+ * has to be read back (iommu_iova_to_phys against the VF's own
+ * default domain, which is where dma_buf_map_attachment landed it)
+ * and then bound at the placeholder's IOVA via
+ * vfmig_iova_bind_user_mmio_phys(). The eager mapping at @fresh_iova
+ * is left in place for the caller's normal dma-buf teardown path to
+ * unwind; only a second, additional mapping is established here.
+ *
+ * @final_iova_out: on success, the placeholder's IOVA. The caller
+ * must fix up the umem's sgt (sg_dma_address) to this value before
+ * the mkey/ibmr is committed.
+ */
+int vfmig_iova_relocate_dmabuf_mr(struct vfmig_iova_domain *dom,
+				  u32 mkey_index, dma_addr_t fresh_iova,
+				  dma_addr_t *final_iova_out)
+{
+	struct vfmig_iova_page *placeholder;
+	struct iommu_domain *default_dom;
+	u64 instance_key;
+	size_t placeholder_len;
+	phys_addr_t phys;
+
+	if (!dom || !final_iova_out)
+		return -EINVAL;
+	if (mkey_index == 0 || (mkey_index & ~0xffffffU))
+		return -EINVAL;
+
+	instance_key = VFMIG_HUOBJ_KEY(VFMIG_HUOBJ_KIND_MR, mkey_index);
+
+	mutex_lock(&dom->lock);
+	placeholder = vfmig_iova_user_index_lookup_locked(dom, instance_key);
+	if (!placeholder) {
+		mutex_unlock(&dom->lock);
+		dev_err_ratelimited(&dom->vf_pdev->dev,
+				    "vfmig_iova: vf %u relocate_dmabuf_mr: mkey_index=0x%x no placeholder at key=0x%llx (KIND_MR)\n",
+				    dom->vf_id, mkey_index,
+				    (unsigned long long)instance_key);
+		return -ENOENT;
+	}
+	placeholder_len = placeholder->len;
+	mutex_unlock(&dom->lock);
+
+	default_dom = iommu_get_domain_for_dev(vfmig_dom_dev(dom));
+	if (!default_dom)
+		return -ENODEV;
+
+	phys = iommu_iova_to_phys(default_dom, fresh_iova);
+	if (!phys) {
+		dev_err_ratelimited(&dom->vf_pdev->dev,
+				    "vfmig_iova: vf %u relocate_dmabuf_mr: mkey_index=0x%x iommu_iova_to_phys(fresh_iova=0x%llx) returned 0\n",
+				    dom->vf_id, mkey_index,
+				    (unsigned long long)fresh_iova);
+		return -ENOENT;
+	}
+
+	return vfmig_iova_bind_user_mmio_phys(dom, VFMIG_HUOBJ_KIND_MR,
+					      (u64)mkey_index, phys,
+					      placeholder_len, final_iova_out);
+}
+EXPORT_SYMBOL(vfmig_iova_relocate_dmabuf_mr);
+
+/*
+ * Dump-side VA disambiguation: does @target_mkey_index's already-live
+ * MR resolve to the same physical memory as a throwaway probe dma-buf
+ * import that just landed at @probe_iova? Both IOVAs are translated
+ * via the VF's own default dma-iommu domain -- the target's USER_PAGE
+ * arena link and the probe's ordinary eager dma-buf map both live in
+ * that same underlying domain (the arena is a reserved carveout
+ * within it, not a separate domain object), so a single
+ * iommu_iova_to_phys() path serves both. Read-only: never mutates the
+ * registry or any IOMMU mapping.
+ */
+int vfmig_iova_probe_dmabuf_mr(struct vfmig_iova_domain *dom,
+			       u32 target_mkey_index, dma_addr_t probe_iova,
+			       bool *match_out)
+{
+	struct vfmig_iova_page *target;
+	struct iommu_domain *default_dom;
+	u64 instance_key;
+	u64 target_iova;
+	phys_addr_t target_phys, probe_phys;
+
+	if (!dom || !match_out)
+		return -EINVAL;
+	if (target_mkey_index == 0 || (target_mkey_index & ~0xffffffU))
+		return -EINVAL;
+
+	*match_out = false;
+	instance_key = VFMIG_HUOBJ_KEY(VFMIG_HUOBJ_KIND_MR, target_mkey_index);
+
+	mutex_lock(&dom->lock);
+	target = vfmig_iova_user_index_lookup_locked(dom, instance_key);
+	if (!target) {
+		mutex_unlock(&dom->lock);
+		return -ENOENT;
+	}
+	if (!target->external || target->slot != VFMIG_SLOT_USER_PAGE) {
+		mutex_unlock(&dom->lock);
+		return -EINVAL;
+	}
+	target_iova = target->iova;
+	mutex_unlock(&dom->lock);
+
+	default_dom = iommu_get_domain_for_dev(vfmig_dom_dev(dom));
+	if (!default_dom)
+		return -ENODEV;
+
+	target_phys = iommu_iova_to_phys(default_dom, target_iova);
+	probe_phys = iommu_iova_to_phys(default_dom, probe_iova);
+
+	if (target_phys && probe_phys && target_phys == probe_phys)
+		*match_out = true;
+
+	return 0;
+}
+EXPORT_SYMBOL(vfmig_iova_probe_dmabuf_mr);
+
+
 void vfmig_iova_reset_cursor(struct vfmig_iova_domain *dom)
 {
 	unsigned int s;

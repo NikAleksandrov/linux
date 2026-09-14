@@ -1500,6 +1500,67 @@ mlx5_vfmig_bind_user_mr(struct mlx5_core_dev *vf_dev, u32 mkey_index,
 #endif
 
 /*
+ * GPU/peer dma-buf restore-side bind for a freshly-imported MR (e.g.
+ * a CUDA dma-buf export). Unlike mlx5_vfmig_bind_user_mr(), which
+ * binds a not-yet-DMA-mapped umem sg_table directly at the
+ * placeholder's IOVA, a dma-buf import has no such two-phase split --
+ * dma_buf_map_attachment() DMA-maps eagerly as part of the import.
+ * This entry point instead relocates the already-mapped fresh entry
+ * to the placeholder's IOVA.
+ *
+ * Caller: mlx5_ib_umem_restore_mr_dmabuf(), AFTER the dma-buf import
+ * has completed (so @fresh_iova is known -- read back from the
+ * resulting umem's sgt).
+ *
+ * @final_iova_out: on success, the placeholder's IOVA. The caller
+ * must fix up the umem's sgt (sg_dma_address) to this value before
+ * the mkey/ibmr is committed.
+ *
+ * Same return-code semantics as mlx5_vfmig_bind_user_mr, plus:
+ *   -ENOENT   also returned if no registry entry exists at
+ *             @fresh_iova (caller passed the wrong IOVA -- should not
+ *             happen if called immediately after a successful
+ *             dma-buf import).
+ */
+#if IS_ENABLED(CONFIG_MLX5_VFMIG)
+int mlx5_vfmig_relocate_dmabuf_mr(struct mlx5_core_dev *vf_dev,
+				  u32 mkey_index, dma_addr_t fresh_iova,
+				  dma_addr_t *final_iova_out);
+#else
+static inline int
+mlx5_vfmig_relocate_dmabuf_mr(struct mlx5_core_dev *vf_dev, u32 mkey_index,
+			      dma_addr_t fresh_iova,
+			      dma_addr_t *final_iova_out)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
+/*
+ * Dump-side VA disambiguation: does @vf_dev's already-live
+ * @target_mkey_index MR resolve to the same physical memory as a
+ * probe dma-buf import that just landed at @probe_iova? Read-only --
+ * unlike relocate, a NULL vfmig_iova_dom here just means "not
+ * vfmig-tracked", which the probe caller (mlx5_ib) surfaces as
+ * -ENODEV / -EOPNOTSUPP rather than a hard failure of anything
+ * already in flight.
+ */
+#if IS_ENABLED(CONFIG_MLX5_VFMIG)
+int mlx5_vfmig_probe_dmabuf_mr(struct mlx5_core_dev *vf_dev,
+			       u32 target_mkey_index, dma_addr_t probe_iova,
+			       bool *match_out);
+#else
+static inline int
+mlx5_vfmig_probe_dmabuf_mr(struct mlx5_core_dev *vf_dev,
+			   u32 target_mkey_index, dma_addr_t probe_iova,
+			   bool *match_out)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
+
+/*
  * Destination-side bind for a freshly-pinned user CQ CQE-ring umem in
  * the per-VF vfmig deterministic IOVA domain. The mlx5_ib RESTORE_CQ
  * verb body calls this (via mlx5_ib_umem_restore_cq) after ib_umem_pin()

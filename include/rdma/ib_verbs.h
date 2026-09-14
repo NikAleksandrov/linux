@@ -3103,6 +3103,8 @@ struct ib_device_ops {
 	 */
 	int (*umem_place)(struct ib_umem *umem);
 	void (*umem_unplace)(struct ib_umem *umem);
+
+	/*
 	 * CRIU-restore variant of reg_user_mr_dmabuf. Sibling of
 	 * restore_mr, not an overload of it -- see
 	 * UVERBS_METHOD_RESTORE_MR_DMABUF's doc comment in
