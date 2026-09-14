@@ -103,6 +103,8 @@ enum uverbs_methods_restore {
 	UVERBS_METHOD_RESTORE_MR,
 	UVERBS_METHOD_RESTORE_CQ,
 	UVERBS_METHOD_RESTORE_QP,
+	UVERBS_METHOD_RESTORE_MR_DMABUF,
+	UVERBS_METHOD_PROBE_MR_DMABUF,
 };
 
 enum uverbs_attrs_restore_pd {
@@ -168,6 +170,117 @@ enum uverbs_attrs_restore_mr {
 	 */
 	UVERBS_ATTR_RESTORE_MR_RESP_LKEY,
 	UVERBS_ATTR_RESTORE_MR_RESP_RKEY,
+};
+
+/*
+ * UVERBS_METHOD_RESTORE_MR_DMABUF attributes.
+ *
+ * Separate method from UVERBS_METHOD_RESTORE_MR, not an extension of
+ * it: a GPU/peer dma-buf MR restore takes a dma-buf fd (+ offset)
+ * instead of a host virtual address (UVERBS_ATTR_RESTORE_MR_ADDR),
+ * and the mlx5 driver-side handling genuinely differs (see
+ * gpu-dmabuf-criu-plan.md §3b for why the regular RESTORE_MR
+ * ib_umem_pin-then-bind trick doesn't apply to dma-buf). Kept as its
+ * own method rather than adding an optional dmabuf_fd attr to the
+ * existing one so the generic core dispatcher's mandatory-ADDR
+ * semantics for RESTORE_MR are untouched for every other driver
+ * (rxe) and every existing caller.
+ *
+ * Otherwise mirrors UVERBS_METHOD_RESTORE_MR closely: same
+ * lkey/rkey-hint contract, same driver-private-state-via-UHW pattern
+ * (struct mlx5_ib_restore_mr_dmabuf_req, carrying mkey_index -- same
+ * shape as struct mlx5_ib_restore_mr_req).
+ */
+enum uverbs_attrs_restore_mr_dmabuf {
+	/*
+	 * Mandatory u32 input. Target ufile handle the restored MR
+	 * uobject must occupy. Same semantics as
+	 * UVERBS_ATTR_RESTORE_MR_HANDLE.
+	 */
+	UVERBS_ATTR_RESTORE_MR_DMABUF_HANDLE,
+	/*
+	 * Mandatory IDR input. Parent PD's ufile handle. Same semantics
+	 * as UVERBS_ATTR_RESTORE_MR_PD_HANDLE.
+	 */
+	UVERBS_ATTR_RESTORE_MR_DMABUF_PD_HANDLE,
+	/*
+	 * Mandatory FD input. The dma-buf file descriptor for a FRESH
+	 * GPU/peer memory allocation the caller made on the destination
+	 * host (CRIU restore userspace allocates + exports this before
+	 * issuing the restore verb -- see gpu-dmabuf-criu-plan.md §3f).
+	 * NOT the source's dma-buf fd, which is meaningless on this
+	 * host.
+	 */
+	UVERBS_ATTR_RESTORE_MR_DMABUF_FD,
+	/*
+	 * Mandatory u64 inputs: offset into the dma-buf + length + the
+	 * RDMA-visible iova (same meaning as UVERBS_ATTR_RESTORE_MR_IOVA
+	 * -- the virtual address userspace uses in RDMA ops against this
+	 * MR, independent of the vfmig-internal IOVA the kernel binds
+	 * the dma-buf's phys pages at).
+	 */
+	UVERBS_ATTR_RESTORE_MR_DMABUF_OFFSET,
+	UVERBS_ATTR_RESTORE_MR_DMABUF_LENGTH,
+	UVERBS_ATTR_RESTORE_MR_DMABUF_IOVA,
+	/* Mandatory enum ib_access_flags input. */
+	UVERBS_ATTR_RESTORE_MR_DMABUF_ACCESS_FLAGS,
+	/*
+	 * Mandatory u32 inputs. Wire-visible identity hints; same
+	 * contract as UVERBS_ATTR_RESTORE_MR_LKEY_HINT/_RKEY_HINT.
+	 */
+	UVERBS_ATTR_RESTORE_MR_DMABUF_LKEY_HINT,
+	UVERBS_ATTR_RESTORE_MR_DMABUF_RKEY_HINT,
+	/*
+	 * Mandatory u32 outputs. Actual lkey/rkey the kernel installed.
+	 */
+	UVERBS_ATTR_RESTORE_MR_DMABUF_RESP_LKEY,
+	UVERBS_ATTR_RESTORE_MR_DMABUF_RESP_RKEY,
+};
+
+/*
+ * UVERBS_METHOD_PROBE_MR_DMABUF attributes.
+ *
+ * Dump-side VA disambiguation -- NOT a restore-mode operation, no
+ * target_handle/pd_handle (nothing is created), and dispatched
+ * WITHOUT the ucontext_is_restore_mode gate every other method under
+ * UVERBS_OBJECT_RESTORE requires (kept in this namespace only for
+ * locality with its sibling RESTORE_MR_DMABUF, whose driver-side
+ * physical-address lookup machinery it reuses read-only). Runs
+ * against a live, ordinary (dump-side) ucontext instead: the caller
+ * already holds an MR it registered normally, and wants to know
+ * whether a throwaway probe dma-buf (freshly exported, via a
+ * ptrace-hijacked cuMemGetHandleForAddressRange(), for one candidate
+ * VA out of several same-length candidates) resolves to the SAME
+ * physical memory that MR is already backed by. See
+ * gpu-dmabuf-criu-plan.md, "dump-time hijack-probe VA
+ * disambiguation".
+ */
+enum uverbs_attrs_probe_mr_dmabuf {
+	/*
+	 * Mandatory IDR input. The caller's own, already-registered
+	 * GPU dma-buf MR to compare the probe against.
+	 */
+	UVERBS_ATTR_PROBE_MR_DMABUF_MR_HANDLE,
+	/*
+	 * Mandatory FD input. The throwaway probe dma-buf -- freshly
+	 * exported for one candidate VA, not the MR's own dma-buf
+	 * (which no longer exists as a distinct fd by the time this
+	 * runs; see gpu-dmabuf-criu-plan.md §3f on dma-buf fds being
+	 * single-use).
+	 */
+	UVERBS_ATTR_PROBE_MR_DMABUF_FD,
+	/* Mandatory u64 inputs: offset into the probe dma-buf + length. */
+	UVERBS_ATTR_PROBE_MR_DMABUF_OFFSET,
+	UVERBS_ATTR_PROBE_MR_DMABUF_LENGTH,
+	/* Mandatory enum ib_access_flags input. */
+	UVERBS_ATTR_PROBE_MR_DMABUF_ACCESS_FLAGS,
+	/*
+	 * Mandatory u8 output. Nonzero iff the probe dma-buf resolves
+	 * to the same physical memory as UVERBS_ATTR_PROBE_MR_DMABUF_MR_HANDLE.
+	 * A zero result is a normal "wrong candidate" outcome, not an
+	 * error -- the ioctl itself still returns 0.
+	 */
+	UVERBS_ATTR_PROBE_MR_DMABUF_RESP_MATCH,
 };
 
 /*

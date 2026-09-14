@@ -3193,6 +3193,353 @@ static int mlx5_ib_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 
 	(void)target_handle;	/* dispatcher reserved this in the ufile idr */
 
+	mr = kzalloc(sizeof(*mr), GFP_KERNEL);
+	if (!mr)
+		return ERR_PTR(-ENOMEM);
+
+	/*
+	 * Stage-3 D3 destination-side umem bind. Pins user pages,
+	 * builds the sg_append_table, and iommu_maps each sg at the
+	 * placeholder IOVA range that LOAD_VHCA_STATE installed for
+	 * (KIND_MR, mkey_index). On failure the helper has already
+	 * unwound any pin + partial bind via ib_umem_release().
+	 *
+	 * Run before mmkey-state population so a bind failure doesn't
+	 * leave behind a half-initialised mr->mmkey. On success the
+	 * umem is owned by mr and will be released by
+	 * __mlx5_ib_dereg_mr's ib_umem_release(mr->umem) path
+	 * (modulo the v0 abnormal-exit leak documented above).
+	 */
+	umem = mlx5_ib_umem_restore_mr(dev, req.mkey_index, addr, length,
+				       access);
+	if (IS_ERR(umem)) {
+		err = PTR_ERR(umem);
+		kfree(mr);
+		return ERR_PTR(err);
+	}
+
+	/*
+	 * Adopt the FW mkey state. We do not issue any FW command
+	 * here -- the mkey was alive in destination FW post-LOAD per
+	 * the S4b empirical chain. mr->mmkey.key is the full
+	 * (mkey_index << 8 | variant) key the wire sees.
+	 */
+	mr->mmkey.key = lkey_hint;
+	mr->mmkey.type = MLX5_MKEY_MR;
+	mr->mmkey.ndescs = 0;
+	init_waitqueue_head(&mr->mmkey.wait);
+	refcount_set(&mr->mmkey.usecount, 0);
+	mr->mmkey.cache_ent = NULL;
+	mr->mmkey.cacheable = 0;
+
+	mr->umem = umem;
+	mr->access_flags = access;	/* mlx5-private (user-MR branch) */
+	/*
+	 * v0 page_shift: the adopted FW mkey carries its own
+	 * mkc.log_page_size from the source's CREATE_MKEY (preserved
+	 * across LOAD_VHCA_STATE per the S4b empirical chain), and
+	 * the data path uses that field for DMA address translation
+	 * -- not mr->page_shift. The kernel-side mr->page_shift is
+	 * only consulted by UMR descriptor generation (we never run
+	 * UMR on adopted MRs; cache_ent = NULL) and a handful of
+	 * diagnostic dumps. PAGE_SHIFT is safe; per-umem optimisation
+	 * via mlx5_umem_mkc_find_best_pgsz() is deferred.
+	 */
+	mr->page_shift = PAGE_SHIFT;
+
+	/*
+	 * Wire-visible identity. The dispatcher echoes these back to
+	 * userspace via RESP_LKEY / RESP_RKEY so CRIU can verify the
+	 * driver honoured the hint (mlx5 always does; rxe doesn't,
+	 * which is the documented behavioural difference between the
+	 * two backends).
+	 */
+	mr->ibmr.lkey = lkey_hint;
+	mr->ibmr.rkey = rkey_hint;
+
+	/*
+	 * reg_pages accounting parity with create_real_mr /
+	 * alloc_cacheable_mr / mlx5_ib_reg_user_mr_dmabuf: every
+	 * caller that assigns a non-NULL mr->umem bumps reg_pages by
+	 * ib_umem_num_pages() so the symmetric atomic_sub() in
+	 * __mlx5_ib_dereg_mr (mr.c, "if (mr->umem)" arm) does not
+	 * underflow.
+	 */
+	atomic_add(ib_umem_num_pages(umem), &dev->mdev->priv.reg_pages);
+
+	mlx5_ib_dbg(dev,
+		    "vfmig_mr_dbg: restore_mr ibdev=%s mkey_index=0x%x lkey=0x%x pdn=0x%x uid=%u target_handle=0x%x umem_npages=%zu\n",
+		    dev_name(&ibpd->device->dev), req.mkey_index, lkey_hint,
+		    mpd->pdn, mpd->uid, target_handle,
+		    ib_umem_num_pages(umem));
+
+	return &mr->ibmr;
+}
+
+/*
+ * mlx5_ib_restore_mr_dmabuf: CRIU-managed GPU/peer dma-buf MR
+ * restore, sibling of mlx5_ib_restore_mr above (same Model A FW mkey
+ * adoption), differing only in how the backing memory is acquired:
+ * a fresh dma-buf import + relocate (mlx5_ib_umem_restore_mr_dmabuf,
+ * mr.c) instead of ib_umem_pin + bind (mlx5_ib_umem_restore_mr,
+ * mem.c). See gpu-dmabuf-criu-plan.md §3a/§3b for why the two can't
+ * share one code path, and §3c for the relocate mechanism.
+ *
+ * The dispatcher (UVERBS_HANDLER(UVERBS_METHOD_RESTORE_MR_DMABUF),
+ * uverbs_std_types_restore.c) has done the same pre-work as
+ * UVERBS_METHOD_RESTORE_MR's: gated on vfmig_restore_mode, resolved
+ * @ibpd, reserved @target_handle. @dmabuf_fd is a FRESH dma-buf the
+ * CRIU restore userspace allocated and exported on THIS host (see
+ * §3f) -- not the source's dma-buf fd.
+ *
+ * v0 simplifications and invariants are identical to mlx5_ib_restore_mr:
+ * no mkey-cache/ODP/UMR participation for the adopted mkey, same
+ * lkey/rkey/mkey_index cross-check, same dealloc-ordering and
+ * abnormal-exit-path behaviour (DESTROY_MKEY succeeds even with live
+ * dependents; see that function's doc comment for the full empirical
+ * chain -- it applies unchanged here since both restore adopted FW
+ * mkey state the same way).
+ */
+static struct ib_mr *mlx5_ib_restore_mr_dmabuf(struct ib_pd *ibpd,
+					       u32 target_handle,
+					       int dmabuf_fd, u64 offset,
+					       u64 length, u64 iova,
+					       int access, u32 lkey_hint,
+					       u32 rkey_hint,
+					       struct ib_udata *udata)
+{
+	struct mlx5_ib_dev *dev = to_mdev(ibpd->device);
+	struct mlx5_ib_pd *mpd = to_mpd(ibpd);
+	struct mlx5_ib_ucontext *context = rdma_udata_to_drv_context(
+		udata, struct mlx5_ib_ucontext, ibucontext);
+	struct mlx5_ib_restore_mr_dmabuf_req req = {};
+	struct mlx5_ib_mr *mr;
+	struct ib_umem *umem;
+	int err;
+
+	/*
+	 * vfmig_mr_dbg tracing, 2026-08-19: unconditional (mlx5_ib_warn,
+	 * not dyndbg-gated mlx5_ib_dbg) so a single kernel build captures
+	 * full step-by-step visibility into this path without needing to
+	 * separately enable dynamic debug before every test run --
+	 * cross-host rebuild+reload+test cycles are expensive, so batch
+	 * every diagnostic that might be needed into one build rather
+	 * than iterating one at a time. Safe to leave in place afterward
+	 * (low volume, only fires on GPU_DMABUF MR restore).
+	 */
+	mlx5_ib_warn(dev,
+		     "vfmig_mr_dbg: restore_mr_dmabuf ENTRY target_handle=0x%x dmabuf_fd=%d offset=0x%llx length=0x%llx iova=0x%llx access=0x%x lkey_hint=0x%x rkey_hint=0x%x\n",
+		     target_handle, dmabuf_fd, offset, length, iova, access,
+		     lkey_hint, rkey_hint);
+
+	if (!context) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: no ucontext (udata not from a ucontext-bound ioctl?)\n");
+		return ERR_PTR(-EINVAL);
+	}
+	if (!context->vfmig_restore_mode) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: ucontext not in vfmig_restore_mode\n");
+		return ERR_PTR(-EPERM);
+	}
+
+	if (udata->inlen < sizeof(req) || udata->outlen != 0) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: bad udata size inlen=%zu outlen=%zu (want inlen>=%zu, outlen==0)\n",
+			     udata->inlen, udata->outlen, sizeof(req));
+		return ERR_PTR(-EINVAL);
+	}
+	err = ib_copy_from_udata(&req, udata, sizeof(req));
+	if (err) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: ib_copy_from_udata err=%d\n",
+			     err);
+		return ERR_PTR(err);
+	}
+	if (req.reserved || req.reserved2) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: nonzero reserved fields reserved=0x%x reserved2=0x%x\n",
+			     req.reserved, req.reserved2);
+		return ERR_PTR(-EINVAL);
+	}
+	if (req.mkey_index & ~0xffffffU || req.mkey_index == 0) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: bad mkey_index=0x%x\n",
+			     req.mkey_index);
+		return ERR_PTR(-EINVAL);
+	}
+
+	if (lkey_hint != rkey_hint) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: lkey_hint=0x%x != rkey_hint=0x%x\n",
+			     lkey_hint, rkey_hint);
+		return ERR_PTR(-EINVAL);
+	}
+	if ((lkey_hint >> 8) != req.mkey_index) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: lkey_hint>>8=0x%x != mkey_index=0x%x\n",
+			     lkey_hint >> 8, req.mkey_index);
+		return ERR_PTR(-EINVAL);
+	}
+
+	mlx5_ib_warn(dev,
+		     "vfmig_mr_dbg: restore_mr_dmabuf udata OK mkey_index=0x%x lkey_hint=0x%x rkey_hint=0x%x, calling mlx5r_umr_resource_init\n",
+		     req.mkey_index, lkey_hint, rkey_hint);
+
+	(void)iova;		/* dispatcher populates mr->ibmr.iova */
+	(void)target_handle;	/* dispatcher reserved this in the ufile idr */
+
+	/*
+	 * Unlike mlx5_ib_restore_mr (see its doc comment: "No UMR
+	 * resource init; we never run UMR on this mr"), this sibling
+	 * DOES run UMR -- mlx5_ib_umem_restore_mr_dmabuf() below calls
+	 * mlx5_ib_init_dmabuf_mr(), which posts a UMR WQE via
+	 * dev->umrc.qp/cq. Those are lazily created on first use;
+	 * mirror reg_user_mr_dmabuf's ordering (mr.c) and ensure them
+	 * before anything else runs.
+	 */
+	err = mlx5r_umr_resource_init(dev);
+	if (err) {
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: mlx5r_umr_resource_init err=%d\n",
+			     err);
+		return ERR_PTR(err);
+	}
+	mlx5_ib_warn(dev,
+		     "vfmig_mr_dbg: restore_mr_dmabuf mlx5r_umr_resource_init OK, allocating mr\n");
+
+	mr = kzalloc(sizeof(*mr), GFP_KERNEL);
+	if (!mr)
+		return ERR_PTR(-ENOMEM);
+
+	/*
+	 * Unlike mlx5_ib_restore_mr, this mmkey/ibmr population MUST
+	 * happen before mlx5_ib_umem_restore_mr_dmabuf(), not after:
+	 * that call runs mlx5_ib_init_dmabuf_mr() synchronously (via
+	 * ib_umem_dmabuf_get()'s move-notify callback -> pagefault
+	 * -> mlx5r_umr_update_mr_pas()), which dereferences
+	 * mr_to_mdev(mr) (i.e. mr->ibmr.device) and posts a UMR WQE
+	 * addressed by mr->mmkey.key. A kzalloc'd mr has both as
+	 * NULL/0 -- leaving this population for afterwards (as
+	 * mlx5_ib_restore_mr does, safely, since its umem helper never
+	 * touches the dmabuf pagefault path) crashes with a NULL
+	 * pointer dereference the first time this verb is actually
+	 * exercised (confirmed on 2026-08-19: mr_to_mdev(mr) returning
+	 * NULL, then dev->mdev read as NULL + offsetof(struct
+	 * mlx5_ib_dev, mdev)).
+	 */
+	mr->ibmr.device = &dev->ib_dev;
+	mr->ibmr.pd = ibpd;
+	mr->mmkey.key = lkey_hint;
+	mr->mmkey.type = MLX5_MKEY_MR;
+	mr->mmkey.ndescs = 0;
+	init_waitqueue_head(&mr->mmkey.wait);
+	refcount_set(&mr->mmkey.usecount, 0);
+	mr->mmkey.cache_ent = NULL;
+	mr->mmkey.cacheable = 0;
+
+	mr->access_flags = access;
+	mr->page_shift = PAGE_SHIFT;
+
+	mr->ibmr.lkey = lkey_hint;
+	mr->ibmr.rkey = rkey_hint;
+
+	/*
+	 * Stage-3 D3 dma-buf destination-side import + relocate. On
+	 * failure, mr->umem is left NULL by the callee but mr itself
+	 * (with the mmkey/ibmr state just populated above) is still
+	 * ours to free -- same half-initialised-mr-on-failure contract
+	 * as mlx5_ib_restore_mr, just with the population order
+	 * flipped for the reason above.
+	 */
+	mlx5_ib_warn(dev,
+		     "vfmig_mr_dbg: restore_mr_dmabuf calling mlx5_ib_umem_restore_mr_dmabuf mkey_index=0x%x offset=0x%llx length=0x%llx dmabuf_fd=%d access=0x%x (this posts a UMR WQE on dev->umrc.qp/cq)\n",
+		     req.mkey_index, offset, length, dmabuf_fd, access);
+	umem = mlx5_ib_umem_restore_mr_dmabuf(dev, mr, req.mkey_index, offset,
+					      length, dmabuf_fd, access);
+	if (IS_ERR(umem)) {
+		err = PTR_ERR(umem);
+		mlx5_ib_warn(dev,
+			     "vfmig_mr_dbg: restore_mr_dmabuf FAIL: mlx5_ib_umem_restore_mr_dmabuf err=%d\n",
+			     err);
+		kfree(mr);
+		return ERR_PTR(err);
+	}
+
+	atomic_add(ib_umem_num_pages(umem), &dev->mdev->priv.reg_pages);
+
+	mlx5_ib_warn(dev,
+		    "vfmig_mr_dbg: restore_mr_dmabuf SUCCESS ibdev=%s mkey_index=0x%x lkey=0x%x pdn=0x%x uid=%u target_handle=0x%x umem_npages=%zu\n",
+		    dev_name(&ibpd->device->dev), req.mkey_index, lkey_hint,
+		    mpd->pdn, mpd->uid, target_handle,
+		    ib_umem_num_pages(umem));
+
+	return &mr->ibmr;
+}
+
+/*
+ * mlx5_ib_probe_mr_dmabuf: dump-side VA disambiguation. @mr is an
+ * EXISTING, live, already-registered GPU dma-buf MR (the one CRIU
+ * dump is trying to find the CUdeviceptr for); @dmabuf_fd is a
+ * THROWAWAY probe dma-buf, freshly exported by a ptrace-hijacked
+ * cuMemGetHandleForAddressRange(candidate_va) call for one candidate
+ * VA from the drgn/bpftrace enumeration. Imports the probe fd just
+ * long enough to get its physical address, asks the vfmig registry
+ * whether that matches @mr's already-live physical address, then
+ * releases the probe umem unconditionally -- this is a pure
+ * read-only check, nothing is left mapped/pinned/bound by it.
+ *
+ * No UMR, no mkey adoption, no relocate: unlike
+ * mlx5_ib_umem_restore_mr_dmabuf(), the probe dma-buf never becomes
+ * a real MR, so ib_umem_dmabuf_get_pinned() + ib_umem_release() is
+ * the entire lifecycle -- no mlx5r_umr_resource_init() needed either.
+ *
+ * *@match_out is only meaningful when this returns 0. A 0 return
+ * with *@match_out == false is the normal "wrong candidate" outcome,
+ * not an error.
+ */
+static int mlx5_ib_probe_mr_dmabuf(struct ib_mr *mr, int dmabuf_fd,
+				   u64 offset, u64 length, int access,
+				   bool *match_out)
+{
+	struct mlx5_ib_dev *dev = to_mdev(mr->device);
+	struct ib_umem_dmabuf *umem_dmabuf;
+	struct scatterlist *sgl;
+	dma_addr_t probe_iova;
+	u32 target_mkey_index;
+	int err;
+
+	*match_out = false;
+	target_mkey_index = to_mmr(mr)->mmkey.key >> 8;
+
+	mlx5_ib_warn(dev, "vfmig_probe_dbg: ENTRY dmabuf_fd=%d offset=0x%llx length=0x%llx access=0x%x "
+		     "target_mkey_index=0x%x\n", dmabuf_fd, offset, length, access, target_mkey_index);
+
+	umem_dmabuf = ib_umem_dmabuf_get_pinned(&dev->ib_dev, offset, length,
+						dmabuf_fd, access);
+	if (IS_ERR(umem_dmabuf)) {
+		mlx5_ib_warn(dev, "vfmig_probe_dbg: ib_umem_dmabuf_get_pinned failed: %ld\n",
+			     PTR_ERR(umem_dmabuf));
+		return PTR_ERR(umem_dmabuf);
+	}
+
+	if (!umem_dmabuf->sgt || !umem_dmabuf->sgt->sgl) {
+		err = -EIO;
+		goto out_release;
+	}
+	sgl = umem_dmabuf->sgt->sgl;
+	probe_iova = sg_dma_address(sgl) & PAGE_MASK;
+
+	mlx5_ib_warn(dev, "vfmig_probe_dbg: probe_iova=0x%llx, calling mlx5_vfmig_probe_dmabuf_mr\n",
+		     (u64)probe_iova);
+	err = mlx5_vfmig_probe_dmabuf_mr(dev->mdev, target_mkey_index,
+					 probe_iova, match_out);
+	mlx5_ib_warn(dev, "vfmig_probe_dbg: mlx5_vfmig_probe_dmabuf_mr err=%d match=%d\n", err, *match_out);
+
+out_release:
+	ib_umem_release(&umem_dmabuf->umem);
+	return err;
+}
 	/* Mirror mlx5_ib_create_cq's early kernel-side init. */
 	cq->ibcq.cqe = attr->cqe;
 	mutex_init(&cq->resize_mutex);
@@ -5565,6 +5912,8 @@ static const struct ib_device_ops mlx5_ib_dev_ops = {
 	.resize_user_cq = mlx5_ib_resize_cq,
 	.restore_cq = mlx5_ib_restore_cq,
 	.restore_mr = mlx5_ib_restore_mr,
+	.restore_mr_dmabuf = mlx5_ib_restore_mr_dmabuf,
+	.probe_mr_dmabuf = mlx5_ib_probe_mr_dmabuf,
 	.restore_pd = mlx5_ib_restore_pd,
 	.restore_qp = mlx5_ib_restore_qp,
 	.ucontext_is_restore_mode = mlx5_ib_ucontext_is_restore_mode,
