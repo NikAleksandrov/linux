@@ -1354,6 +1354,16 @@ mlx5_vfmig_unmap_umem(struct mlx5_core_dev *vf_dev, struct sg_table *sgt)
  * usable for data path, just not CRIU-restorable.
  */
 #if IS_ENABLED(CONFIG_MLX5_VFMIG)
+/*
+ * Place / unplace an exporter-mapped dma-buf scatterlist in the per-VF
+ * deterministic IOVA arena. dma-buf counterpart of mlx5_vfmig_map_umem();
+ * driven by the ib_core umem_dmabuf_place hook.
+ */
+int mlx5_vfmig_map_dmabuf(struct mlx5_core_dev *vf_dev, struct sg_table *sgt,
+			  dma_addr_t *place_iova);
+void mlx5_vfmig_unmap_dmabuf(struct mlx5_core_dev *vf_dev,
+			     struct sg_table *sgt, bool final);
+
 int mlx5_vfmig_retag_user_mr(struct mlx5_core_dev *vf_dev, u32 mkey_index,
 			     dma_addr_t iova_base, size_t length);
 #else

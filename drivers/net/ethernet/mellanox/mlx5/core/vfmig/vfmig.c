@@ -3868,6 +3868,43 @@ void mlx5_vfmig_unmap_umem(struct mlx5_core_dev *vf_dev, struct sg_table *sgt)
 EXPORT_SYMBOL(mlx5_vfmig_unmap_umem);
 
 /*
+ * dma-buf counterpart of mlx5_vfmig_map_umem() / mlx5_vfmig_unmap_umem(),
+ * driven by the ib_core umem_dmabuf_place hook. No-op (success) on an
+ * untracked VF so non-vfmig deployments are unaffected.
+ */
+int mlx5_vfmig_map_dmabuf(struct mlx5_core_dev *vf_dev, struct sg_table *sgt,
+			  dma_addr_t *place_iova)
+{
+	struct vfmig_iova_domain *dom;
+
+	if (WARN_ON_ONCE(!vf_dev || !sgt))
+		return -EINVAL;
+
+	dom = vf_dev->cmd.vfmig_iova_dom;
+	if (!dom)
+		return 0;
+
+	return vfmig_iova_map_dmabuf_sgt(dom, sgt, place_iova);
+}
+EXPORT_SYMBOL(mlx5_vfmig_map_dmabuf);
+
+void mlx5_vfmig_unmap_dmabuf(struct mlx5_core_dev *vf_dev, struct sg_table *sgt,
+			     bool final)
+{
+	struct vfmig_iova_domain *dom;
+
+	if (WARN_ON_ONCE(!vf_dev || !sgt))
+		return;
+
+	dom = vf_dev->cmd.vfmig_iova_dom;
+	if (!dom)
+		return;
+
+	vfmig_iova_unmap_dmabuf_sgt(dom, sgt, final);
+}
+EXPORT_SYMBOL(mlx5_vfmig_unmap_dmabuf);
+
+/*
  * Public Stage-2 source-side retag entry point for the mlx5_ib MR
  * creation path (header docstring in include/linux/mlx5/driver.h).
  *

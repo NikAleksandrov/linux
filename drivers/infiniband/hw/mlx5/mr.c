@@ -1004,6 +1004,25 @@ reg_user_mr_dmabuf(struct ib_pd *pd, struct device *dma_device,
 	err = mlx5_ib_init_dmabuf_mr(mr, pd);
 	if (err)
 		goto err_dereg_mr;
+
+	if (dev->mdev->cmd.vfmig_iova_dom && umem_dmabuf->sgt &&
+	    umem_dmabuf->sgt->sgl) {
+		struct scatterlist *sgl = umem_dmabuf->sgt->sgl;
+		dma_addr_t iova_base = sg_dma_address(sgl) & PAGE_MASK;
+		size_t retag_length = ALIGN((sg_dma_address(sgl) & ~PAGE_MASK) +
+					    length, PAGE_SIZE);
+		u32 mkey_index = mr->mmkey.key >> 8;
+		int retag_err;
+
+		retag_err = mlx5_vfmig_retag_user_mr(dev->mdev, mkey_index,
+						     iova_base, retag_length);
+		if (retag_err)
+			mlx5_ib_warn(dev,
+				     "vfmig: source-side retag for dma-buf MR failed: mkey_index=0x%x iova_base=0x%llx length=0x%zx err=%d -- MR usable but not CRIU-restorable\n",
+				     mkey_index, (u64)iova_base, retag_length,
+				     retag_err);
+	}
+
 	return &mr->ibmr;
 
 err_dereg_mr:

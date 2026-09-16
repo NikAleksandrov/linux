@@ -5758,6 +5758,30 @@ static void mlx5_ib_umem_unplace(struct ib_umem *umem)
 	mlx5_vfmig_unmap_umem(dev->mdev, &umem->sgt_append.sgt);
 }
 
+/*
+ * dma-buf counterpart of the above. The exporter has already mapped the
+ * sgt by the time this runs, so mlx5_vfmig_map_dmabuf() recovers the
+ * physical pages from the VF's default domain rather than from sg_phys(),
+ * which is meaningless for the BAR-backed memory a GPU dma-buf exports.
+ */
+static int mlx5_ib_umem_dmabuf_place(struct ib_umem_dmabuf *umem_dmabuf)
+{
+	struct mlx5_ib_dev *dev = to_mdev(umem_dmabuf->umem.ibdev);
+
+	return mlx5_vfmig_map_dmabuf(dev->mdev,
+				     &umem_dmabuf->umem.sgt_append.sgt,
+				     umem_dmabuf->place_iova);
+}
+
+static void mlx5_ib_umem_dmabuf_unplace(struct ib_umem_dmabuf *umem_dmabuf,
+					bool final)
+{
+	struct mlx5_ib_dev *dev = to_mdev(umem_dmabuf->umem.ibdev);
+
+	mlx5_vfmig_unmap_dmabuf(dev->mdev,
+				&umem_dmabuf->umem.sgt_append.sgt, final);
+}
+
 static const struct ib_device_ops mlx5_ib_dev_ops = {
 	.owner = THIS_MODULE,
 	.driver_id = RDMA_DRIVER_MLX5,
@@ -5835,6 +5859,8 @@ static const struct ib_device_ops mlx5_ib_dev_ops = {
 	.ufile_hw_cleanup = mlx5_ib_ufile_hw_cleanup,
 	.umem_place = mlx5_ib_umem_place,
 	.umem_unplace = mlx5_ib_umem_unplace,
+	.umem_dmabuf_place = mlx5_ib_umem_dmabuf_place,
+	.umem_dmabuf_unplace = mlx5_ib_umem_dmabuf_unplace,
 
 	INIT_RDMA_OBJ_SIZE(ib_ah, mlx5_ib_ah, ibah),
 	INIT_RDMA_OBJ_SIZE(ib_counters, mlx5_ib_mcounters, ibcntrs),

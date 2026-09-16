@@ -511,7 +511,16 @@ vfmig_iova_destroy_page_locked(struct vfmig_iova_domain *dom,
 {
 	if (!RB_EMPTY_NODE(&p->user_index_node))
 		rb_erase(&p->user_index_node, &dom->user_index);
-	if (unmap)
+	/*
+	 * @awaiting_bind entries hold an IOVA window and an identity but no
+	 * arena link: either a LOAD-side placeholder that was never bound, or
+	 * a source-side entry demoted when its dma-buf was invalidated.
+	 * Unlinking one would be a second dma_iova_unlink() of a range that is
+	 * already unlinked, which corrupts the arena's mapping state -- the
+	 * next allocation in the fresh domain then fails with -EADDRINUSE and
+	 * the VF cannot even bring its command ring up.
+	 */
+	if (unmap && !p->awaiting_bind)
 		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
 				vfmig_arena_off(dom, p->iova), p->len,
 				DMA_BIDIRECTIONAL, 0);
@@ -1343,6 +1352,234 @@ int vfmig_iova_replay_external(struct vfmig_iova_domain *dom,
 out_unlock:
 	mutex_unlock(&dom->lock);
 	return err;
+}
+
+/*
+ * Place an already-DMA-mapped dma-buf scatterlist into @dom's USER_PAGE
+ * window, the dma-buf analogue of mlx5_vfmig_map_umem().
+ *
+ * A VA umem is placed before it is ever DMA-mapped, so that path can map
+ * sg_phys() straight into the arena. A dma-buf cannot: the exporter owns the
+ * mapping and has already produced addresses in the VF's *default* domain by
+ * the time we see the sgt (dma_buf_map_attachment()), and its pages are
+ * frequently not struct-page-backed (GPU BAR memory), so sg_phys() is
+ * meaningless here. Recover the physical address the exporter mapped by
+ * walking the default domain -- the same iommu_iova_to_phys() trick the
+ * destination side already uses in vfmig_iova_relocate_dmabuf_mr() -- and
+ * add a second, deterministic arena mapping of that same physical page.
+ *
+ * The exporter's original mapping is left intact; only sg_dma_address() is
+ * rewritten to the arena IOVA so the mkey is built against a snapshot-able
+ * address. ib_core saves and restores the original addresses around this
+ * (see ib_umem_dmabuf_place()), so the exporter still unmaps what it mapped.
+ *
+ * Without this the dma-buf MR never appears in the arena registry at all,
+ * mlx5_vfmig_retag_user_mr() finds nothing to promote and folds its -ENOENT
+ * to success, SAVE emits no HOST_USER_PAGE record, and the destination fails
+ * with "relocate_dmabuf_mr: no placeholder at key=... (KIND_MR)".
+ */
+/*
+ * dom->lock held. Drop the arena link for @p but keep the registry entry,
+ * its identity and its place in the user_index -- i.e. demote a live
+ * external mapping back to the awaiting_bind placeholder state that
+ * vfmig_iova_replay_external() creates on the destination side.
+ *
+ * This is what a movable dma-buf needs at checkpoint time. cuda-checkpoint
+ * evicts the GPU allocation, the exporter fires move_notify, and ib_core
+ * unmaps the dma-buf -- all *before* SAVE_VHCA_STATE walks the arena. If we
+ * destroyed the entry there, SAVE would find external=0 and emit no
+ * HOST_USER_PAGE record, so the destination would have no placeholder and
+ * mlx5_ib_restore_mr_dmabuf -> vfmig_iova_relocate_dmabuf_mr would fail with
+ * "no placeholder at key=... (KIND_MR)". The physical page is legitimately
+ * gone at that point, but the *identity* (kind, fw_id, iova, len) is exactly
+ * what the migration record is made of, so it must outlive the mapping.
+ */
+static void vfmig_iova_user_page_demote_locked(struct vfmig_iova_domain *dom,
+					       struct vfmig_iova_page *p)
+{
+	if (p->awaiting_bind)
+		return;			/* already demoted */
+	dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
+			vfmig_arena_off(dom, p->iova), p->len,
+			DMA_BIDIRECTIONAL, 0);
+	p->awaiting_bind = true;
+}
+
+/*
+ * dom->lock held. Re-establish the arena link for a previously demoted
+ * entry, at its original IOVA. Used when a movable dma-buf is mapped again
+ * after an invalidation: reusing the same window keeps the (kind, fw_id)
+ * identity and the IOVA the mkey was built against stable across the
+ * eviction, instead of stranding the old placeholder and allocating a
+ * second window for the same MR.
+ */
+static int vfmig_iova_user_page_rebind_locked(struct vfmig_iova_domain *dom,
+					      struct vfmig_iova_page *p,
+					      phys_addr_t phys)
+{
+	int err;
+
+	err = dma_iova_link(vfmig_dom_dev(dom), &dom->arena, phys,
+			    vfmig_arena_off(dom, p->iova), p->len,
+			    DMA_BIDIRECTIONAL, 0);
+	if (err)
+		return err;
+	err = dma_iova_sync(vfmig_dom_dev(dom), &dom->arena,
+			    vfmig_arena_off(dom, p->iova), p->len);
+	if (err) {
+		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
+				vfmig_arena_off(dom, p->iova), p->len,
+				DMA_BIDIRECTIONAL, 0);
+		return err;
+	}
+	p->awaiting_bind = false;
+	return 0;
+}
+
+int vfmig_iova_map_dmabuf_sgt(struct vfmig_iova_domain *dom,
+			      struct sg_table *sgt, dma_addr_t *place_iova)
+{
+	struct iommu_domain *default_dom;
+	struct scatterlist *s;
+	unsigned int i, mapped = 0;
+	int err;
+
+	if (!dom || !sgt)
+		return -EINVAL;
+
+	default_dom = iommu_get_domain_for_dev(vfmig_dom_dev(dom));
+	if (!default_dom)
+		return -ENODEV;
+
+	for_each_sgtable_dma_sg(sgt, s, i) {
+		dma_addr_t cur = sg_dma_address(s);
+		unsigned int off = cur & ~PAGE_MASK;
+		unsigned int len = sg_dma_len(s);
+		phys_addr_t phys;
+		dma_addr_t iova;
+
+		phys = iommu_iova_to_phys(default_dom, cur & PAGE_MASK);
+		if (!phys) {
+			dev_warn_ratelimited(vfmig_dom_dev(dom),
+					     "vfmig_iova: vf %u dmabuf place: iommu_iova_to_phys(0x%llx) returned 0\n",
+					     dom->vf_id,
+					     (unsigned long long)(cur & PAGE_MASK));
+			err = -ENXIO;
+			goto err_undo;
+		}
+
+		/*
+		 * Re-map after an invalidation: rebind the demoted placeholder
+		 * at the window this segment used before, so the MR keeps the
+		 * identity and IOVA it was registered with.
+		 */
+		if (place_iova && place_iova[i]) {
+			struct vfmig_iova_page *p;
+
+			mutex_lock(&dom->lock);
+			p = vfmig_iova_find_locked(dom, place_iova[i] & PAGE_MASK);
+			if (p && p->external)
+				err = vfmig_iova_user_page_rebind_locked(dom, p,
+									phys);
+			else
+				err = -ENOENT;
+			mutex_unlock(&dom->lock);
+			if (!err) {
+				sg_dma_address(s) = place_iova[i];
+				mapped++;
+				continue;
+			}
+			/* placeholder gone -- fall through to a fresh window */
+		}
+
+		err = vfmig_iova_user_page_map_phys(dom, phys,
+						    PAGE_ALIGN(len + off),
+						    GFP_KERNEL, &iova);
+		if (err)
+			goto err_undo;
+
+		sg_dma_address(s) = iova + off;
+		mapped++;
+	}
+
+	return 0;
+
+err_undo:
+	for_each_sgtable_dma_sg(sgt, s, i) {
+		dma_addr_t iova;
+		unsigned int off, len;
+
+		if (i >= mapped)
+			break;
+		iova = sg_dma_address(s);
+		off  = iova & ~PAGE_MASK;
+		len  = sg_dma_len(s);
+		(void)vfmig_iova_user_page_unmap_phys(dom, iova - off,
+						      PAGE_ALIGN(len + off));
+	}
+	return err;
+}
+
+/*
+ * Reverse of vfmig_iova_map_dmabuf_sgt(): drop the arena mappings. The
+ * caller (ib_core) restores the exporter's original sg_dma_address values
+ * afterwards, so this only has to release what we added.
+ */
+void vfmig_iova_unmap_dmabuf_sgt(struct vfmig_iova_domain *dom,
+				 struct sg_table *sgt, bool final)
+{
+	struct scatterlist *s;
+	unsigned int i;
+
+	if (!dom || !sgt)
+		return;
+
+	for_each_sgtable_dma_sg(sgt, s, i) {
+		dma_addr_t iova = sg_dma_address(s);
+		unsigned int off = iova & ~PAGE_MASK;
+		unsigned int len = sg_dma_len(s);
+		struct vfmig_iova_page *p;
+
+		/*
+		 * Keep any entry an MR has claimed, whether this is a transient
+		 * invalidation or a final revoke of the dma-buf.
+		 *
+		 * The identity record describes the *MR*, not the umem backing
+		 * it, and during a checkpoint the two do not die together:
+		 * cuda-checkpoint tears down the CUDA context, which revokes
+		 * the dma-buf and destroys the umem (final=1 here), while the
+		 * mlx5 MR uobject lives on and is exactly what CRIU restores.
+		 * Measured ordering on a dump:
+		 *
+		 *   t=400.1  SAVE_VHCA_STATE walks the arena
+		 *   t=410.9  PLACE + RETAG of the *next* registration
+		 *
+		 * i.e. the MR's umem was already gone before SAVE ran. Freeing
+		 * the entry on revoke is what left SAVE with external=0, no
+		 * HOST_USER_PAGE record, and hence no destination placeholder
+		 * for vfmig_iova_relocate_dmabuf_mr() to bind onto.
+		 *
+		 * Demoting instead keeps (kind, fw_id, iova, len) alive with no
+		 * arena link -- the same awaiting_bind shape the LOAD side
+		 * installs -- so SAVE still sees the MR. The entry is reclaimed
+		 * with the domain at SET_TRACKED{disable} / VF teardown.
+		 */
+		{
+			mutex_lock(&dom->lock);
+			p = vfmig_iova_find_locked(dom, (u64)(iova - off));
+			if (p && p->external &&
+			    VFMIG_HUOBJ_KIND(p->instance_key) !=
+				    VFMIG_HUOBJ_KIND_NONE) {
+				vfmig_iova_user_page_demote_locked(dom, p);
+				mutex_unlock(&dom->lock);
+				continue;
+			}
+			mutex_unlock(&dom->lock);
+		}
+
+		(void)vfmig_iova_user_page_unmap_phys(dom, iova - off,
+						      PAGE_ALIGN(len + off));
+	}
 }
 
 int vfmig_iova_retag_external_range(struct vfmig_iova_domain *dom,

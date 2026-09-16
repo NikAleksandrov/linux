@@ -302,6 +302,16 @@ int  vfmig_iova_user_page_unmap_phys(struct vfmig_iova_domain *dom,
 				     dma_addr_t iova, size_t len);
 
 /*
+ * Place / unplace an exporter-mapped dma-buf scatterlist in the USER_PAGE
+ * window. See the definition in vfmig_iova.c for why this cannot reuse the
+ * sg_phys() based VA-umem path.
+ */
+int  vfmig_iova_map_dmabuf_sgt(struct vfmig_iova_domain *dom,
+			       struct sg_table *sgt, dma_addr_t *place_iova);
+void vfmig_iova_unmap_dmabuf_sgt(struct vfmig_iova_domain *dom,
+				 struct sg_table *sgt, bool final);
+
+/*
  * Allocate a single transient page from @dom's transient arena (the top
  * of the per-VF window). Transient allocations are short-lived, single
  * page (@size must be <= PAGE_SIZE), freelist-recycled, and -- unlike
