@@ -160,6 +160,18 @@ struct vfmig_transient_arena {
 struct vfmig_iova_domain {
 	struct dma_iova_state arena;	/* reserved [base, base+PER_VF) */
 	struct pci_dev	    *vf_pdev;	/* held via pci_dev_get() */
+	/*
+	 * The domain @arena was reserved in, plus a reference on the group
+	 * that owns it. The reservation lives in the *group's* default DMA
+	 * domain, which on a shared group (VFs grouped with their upstream
+	 * bridge, i.e. no ACS isolation) outlives the VF itself. Holding the
+	 * group reference keeps that domain -- and its iova_cookie/iovad --
+	 * valid until we release the reservation, so teardown can free it
+	 * even after the VF has been detached and iommu_get_domain_for_dev()
+	 * on @vf_pdev would return NULL.
+	 */
+	struct iommu_group  *arena_group;
+	struct iommu_domain *arena_domain;
 	u32		     vf_id;
 
 	u64		     base;
@@ -721,6 +733,16 @@ int vfmig_iova_domain_create(struct pci_dev *vf_pdev, u32 vf_id,
 		goto err_pci_put;
 	}
 
+	/*
+	 * Pin the domain the reservation now lives in. Must be taken here,
+	 * while the VF is still attached: at destroy time the VF may already
+	 * have been removed from its group by pci_disable_sriov(), and the
+	 * only way back to the iovad holding our range is this saved
+	 * pointer. Released in vfmig_iova_domain_destroy().
+	 */
+	dom->arena_group = iommu_group_get(&vf_pdev->dev);
+	dom->arena_domain = iommu_get_domain_for_dev(&vf_pdev->dev);
+
 	dev_info(&vf_pdev->dev,
 		 "vfmig_iova: vf %u arena reserved on managed domain: kernel slots [0x%llx, 0x%llx) (%u x 0x%llx) + kcoherent carve 0x%llx + USER_PAGE [0x%llx, 0x%llx) + transient [0x%llx, 0x%llx)\n",
 		 vf_id, dom->base,
@@ -754,15 +776,25 @@ void vfmig_iova_domain_destroy(struct vfmig_iova_domain *dom)
 	vf_pdev = dom->vf_pdev;
 
 	/*
-	 * The arena lives in the VF's managed DMA-IOMMU domain. On the
-	 * SET_TRACKED{disable} path the VF (and that domain) are still
-	 * present, so we must dma_iova_unlink() every mapping and release
-	 * the reservation. On the teardown path this runs from
-	 * mlx5_sriov_disable() *after* pci_disable_sriov() has removed the
-	 * VF pci_dev: the device's iommu_group -- and with it the iovad,
-	 * its page tables and our reservation -- are already gone, so any
-	 * dma_iova_*() call here would dereference a NULL iommu_group. Skip
-	 * the arena side in that case and only free memory we own.
+	 * @arena_live tracks whether the VF is still *attached* to its
+	 * domain. On the SET_TRACKED{disable} path it is, so the per-page
+	 * dma_iova_unlink() calls below are both valid and required. On the
+	 * teardown path this runs from mlx5_sriov_disable() *after*
+	 * pci_disable_sriov() has removed the VF from its group: the page
+	 * tables are already torn down, so unlinking is unnecessary and
+	 * would dereference a NULL iommu_group.
+	 *
+	 * The *reservation* is a separate matter and is released
+	 * unconditionally below. It lives in the group's DMA domain, which
+	 * on a shared group (no ACS isolation between the VFs and their
+	 * upstream bridge) outlives the VF -- so the range does NOT go away
+	 * with the device. Skipping the free there leaked the fixed window
+	 * permanently: the next SET_TRACKED for the same VF failed with
+	 * "could not reserve IOVA window ...: -16", and because the leak is
+	 * in the group's iovad rather than in any mlx5 state, it survived a
+	 * full mlx5_core unload/reload -- making tracking work exactly once
+	 * per boot. We keep @arena_domain pinned precisely so this free can
+	 * still happen here.
 	 */
 	arena_live = vf_pdev && iommu_get_domain_for_dev(&vf_pdev->dev);
 
@@ -773,15 +805,16 @@ void vfmig_iova_domain_destroy(struct vfmig_iova_domain *dom)
 		vfmig_iova_destroy_page_locked(dom, p, arena_live);
 	}
 	dom->n_pages = 0;
-	if (arena_live)
-		dma_iova_free_fixed(&vf_pdev->dev, &dom->arena);
+	dma_iova_free_fixed_domain(dom->arena_domain, &dom->arena);
 	mutex_unlock(&dom->lock);
+
+	if (dom->arena_group)
+		iommu_group_put(dom->arena_group);
 
 	if (vf_pdev) {
 		dev_info(&vf_pdev->dev,
-			 "vfmig_iova: vf %u arena %s\n", dom->vf_id,
-			 arena_live ? "released" :
-				      "reclaimed with VF domain");
+			 "vfmig_iova: vf %u arena released (%s)\n", dom->vf_id,
+			 arena_live ? "VF attached" : "VF already detached");
 		pci_dev_put(vf_pdev);
 	}
 
