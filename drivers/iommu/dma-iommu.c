@@ -1923,17 +1923,45 @@ EXPORT_SYMBOL_GPL(dma_iova_alloc_fixed);
  */
 void dma_iova_free_fixed(struct device *dev, struct dma_iova_state *state)
 {
-	struct iommu_domain *domain = iommu_get_dma_domain(dev);
-	struct iommu_dma_cookie *cookie = domain->iova_cookie;
-	struct iova_domain *iovad = &cookie->iovad;
-
 	if (!state->__size)
 		return;
+
+	dma_iova_free_fixed_domain(iommu_get_dma_domain(dev), state);
+}
+EXPORT_SYMBOL_GPL(dma_iova_free_fixed);
+
+/**
+ * dma_iova_free_fixed_domain - Release a fixed range against an explicit domain
+ * @domain: the DMA domain the range was reserved in
+ * @state: IOVA state populated by dma_iova_alloc_fixed()
+ *
+ * Same as dma_iova_free_fixed(), but takes the domain directly instead of
+ * deriving it from a device. For callers whose device may already have been
+ * detached from its group (hot-unplug, SR-IOV disable) by the time they can
+ * release the reservation: the reservation lives in the *group's* domain,
+ * which can outlive the individual device, so looking it up via the device
+ * would spuriously return NULL and leak the range. Such callers must pin the
+ * domain themselves (e.g. iommu_group_get() at reserve time) so it is still
+ * valid here.
+ */
+void dma_iova_free_fixed_domain(struct iommu_domain *domain,
+		struct dma_iova_state *state)
+{
+	struct iommu_dma_cookie *cookie;
+	struct iova_domain *iovad;
+
+	if (!state->__size || !domain)
+		return;
+
+	cookie = domain->iova_cookie;
+	if (!cookie)
+		return;
+	iovad = &cookie->iovad;
 
 	free_iova(iovad, state->addr >> iova_shift(iovad));
 	memset(state, 0, sizeof(*state));
 }
-EXPORT_SYMBOL_GPL(dma_iova_free_fixed);
+EXPORT_SYMBOL_GPL(dma_iova_free_fixed_domain);
 
 static int __dma_iova_link(struct device *dev, dma_addr_t addr,
 		phys_addr_t phys, size_t size, enum dma_data_direction dir,

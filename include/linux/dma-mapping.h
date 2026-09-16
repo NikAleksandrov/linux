@@ -117,6 +117,8 @@
 
 #define DMA_BIT_MASK(n)	GENMASK_ULL((n) - 1, 0)
 
+struct iommu_domain;
+
 struct dma_iova_state {
 	dma_addr_t addr;
 	u64 __size;
@@ -369,6 +371,8 @@ bool dma_iova_try_alloc(struct device *dev, struct dma_iova_state *state,
 int dma_iova_alloc_fixed(struct device *dev, struct dma_iova_state *state,
 		dma_addr_t addr, size_t size);
 void dma_iova_free_fixed(struct device *dev, struct dma_iova_state *state);
+void dma_iova_free_fixed_domain(struct iommu_domain *domain,
+		struct dma_iova_state *state);
 void dma_iova_free(struct device *dev, struct dma_iova_state *state);
 void dma_iova_destroy(struct device *dev, struct dma_iova_state *state,
 		size_t mapped_len, enum dma_data_direction dir,
@@ -397,6 +401,10 @@ static inline int dma_iova_alloc_fixed(struct device *dev,
 	return -EOPNOTSUPP;
 }
 static inline void dma_iova_free_fixed(struct device *dev,
+		struct dma_iova_state *state)
+{
+}
+static inline void dma_iova_free_fixed_domain(struct iommu_domain *domain,
 		struct dma_iova_state *state)
 {
 }
