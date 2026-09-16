@@ -12,6 +12,90 @@
 
 MODULE_IMPORT_NS("DMA_BUF");
 
+/*
+ * Hand the exporter-mapped sgt to the driver so it can re-place the mapping
+ * (see ops.umem_dmabuf_place). The exporter's addresses are saved first and
+ * restored in ib_umem_dmabuf_unplace(), so dma_buf_unmap_attachment() always
+ * sees exactly what dma_buf_map_attachment() produced.
+ */
+static int ib_umem_dmabuf_place(struct ib_umem_dmabuf *umem_dmabuf)
+{
+	struct ib_device *dev = umem_dmabuf->umem.ibdev;
+	struct sg_table *sgt = &umem_dmabuf->umem.sgt_append.sgt;
+	struct scatterlist *sg;
+	dma_addr_t *orig;
+	unsigned int i;
+	int ret;
+
+	if (!dev->use_umem_placement || !dev->ops.umem_dmabuf_place)
+		return 0;
+	if (!sgt->nents)
+		return 0;
+
+	orig = kmalloc_array(sgt->nents, sizeof(*orig), GFP_KERNEL);
+	if (!orig)
+		return -ENOMEM;
+
+	for_each_sgtable_dma_sg(sgt, sg, i)
+		orig[i] = sg_dma_address(sg);
+
+	umem_dmabuf->place_orig = orig;
+	umem_dmabuf->place_nents = sgt->nents;
+
+	ret = dev->ops.umem_dmabuf_place(umem_dmabuf);
+	if (ret) {
+		for_each_sgtable_dma_sg(sgt, sg, i)
+			sg_dma_address(sg) = orig[i];
+		kfree(orig);
+		umem_dmabuf->place_orig = NULL;
+		umem_dmabuf->place_nents = 0;
+		return ret;
+	}
+
+	/*
+	 * Record where the driver put each segment. On a later re-map after an
+	 * invalidation these are handed back so it can rebind the very same
+	 * windows rather than allocating new ones.
+	 */
+	if (!umem_dmabuf->place_iova) {
+		umem_dmabuf->place_iova =
+			kmalloc_array(sgt->nents, sizeof(dma_addr_t),
+				      GFP_KERNEL);
+		if (!umem_dmabuf->place_iova)
+			return 0;	/* rebind is an optimisation, not fatal */
+	}
+	for_each_sgtable_dma_sg(sgt, sg, i)
+		umem_dmabuf->place_iova[i] = sg_dma_address(sg);
+	return 0;
+}
+
+static void ib_umem_dmabuf_unplace(struct ib_umem_dmabuf *umem_dmabuf)
+{
+	struct ib_device *dev = umem_dmabuf->umem.ibdev;
+	struct sg_table *sgt = &umem_dmabuf->umem.sgt_append.sgt;
+	struct scatterlist *sg;
+	unsigned int i;
+	bool final;
+
+	if (!umem_dmabuf->place_orig)
+		return;
+
+	final = umem_dmabuf->revoking || umem_dmabuf->revoked;
+	dev->ops.umem_dmabuf_unplace(umem_dmabuf, final);
+
+	for_each_sgtable_dma_sg(sgt, sg, i)
+		sg_dma_address(sg) = umem_dmabuf->place_orig[i];
+
+	kfree(umem_dmabuf->place_orig);
+	umem_dmabuf->place_orig = NULL;
+	umem_dmabuf->place_nents = 0;
+
+	if (final) {
+		kfree(umem_dmabuf->place_iova);
+		umem_dmabuf->place_iova = NULL;
+	}
+}
+
 int ib_umem_dmabuf_map_pages(struct ib_umem_dmabuf *umem_dmabuf)
 {
 	struct sg_table *sgt;
@@ -66,6 +150,18 @@ int ib_umem_dmabuf_map_pages(struct ib_umem_dmabuf *umem_dmabuf)
 	umem_dmabuf->umem.sgt_append.sgt.nents = nmap;
 	umem_dmabuf->sgt = sgt;
 
+	/*
+	 * Place after the trim above so the driver sees, and re-points, the
+	 * exact segments the MR will be built from. On failure unmap right
+	 * back out: ib_umem_dmabuf_unmap_pages() is safe here because
+	 * ib_umem_dmabuf_place() self-restores before returning an error.
+	 */
+	i = ib_umem_dmabuf_place(umem_dmabuf);
+	if (i) {
+		ib_umem_dmabuf_unmap_pages(umem_dmabuf);
+		return i;
+	}
+
 wait_fence:
 	/*
 	 * Although the sg list is valid now, the content of the pages
@@ -89,6 +185,12 @@ void ib_umem_dmabuf_unmap_pages(struct ib_umem_dmabuf *umem_dmabuf)
 
 	if (!umem_dmabuf->sgt)
 		return;
+
+	/*
+	 * Drop any driver placement and put the exporter's addresses back
+	 * before the untrim below, which adjusts them by first_sg_offset.
+	 */
+	ib_umem_dmabuf_unplace(umem_dmabuf);
 
 	/* retore the original sg list */
 	if (umem_dmabuf->first_sg) {
@@ -197,6 +299,12 @@ static void ib_umem_dmabuf_revoke_locked(struct dma_buf_attachment *attach)
 	if (umem_dmabuf->pinned_revoke)
 		umem_dmabuf->pinned_revoke(umem_dmabuf->private);
 
+	/*
+	 * @revoked is only set at the end, but the unmap below is the final
+	 * one -- flag it so placement teardown releases its state instead of
+	 * preserving it for a re-map that will never come.
+	 */
+	umem_dmabuf->revoking = 1;
 	ib_umem_dmabuf_unmap_pages(umem_dmabuf);
 	if (umem_dmabuf->pinned) {
 		dma_buf_unpin(umem_dmabuf->attach);

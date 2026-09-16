@@ -33,10 +33,31 @@ struct ib_umem_dmabuf {
 	struct scatterlist *last_sg;
 	unsigned long first_sg_offset;
 	unsigned long last_sg_trim;
+	/*
+	 * Saved exporter sg_dma_address values while the driver has the sgt
+	 * placed elsewhere (ops.umem_dmabuf_place). NULL when not placed.
+	 * Restored before dma_buf_unmap_attachment() so the exporter always
+	 * unmaps exactly what it mapped.
+	 */
+	dma_addr_t *place_orig;
+	/*
+	 * The IOVAs the driver placed this sgt at. Kept across a transient
+	 * invalidation so the same windows can be rebound when the buffer is
+	 * mapped again, which keeps the MR's identity and address stable over
+	 * a GPU eviction. Freed only at revoke.
+	 */
+	dma_addr_t *place_iova;
+	unsigned int place_nents;
 	void (*pinned_revoke)(void *priv);
 	void *private;
 	u8 pinned : 1;
 	u8 revoked : 1;
+	/*
+	 * Set for the duration of ib_umem_dmabuf_revoke_locked(), which
+	 * unmaps before it sets @revoked. Lets the placement teardown tell a
+	 * final release from a transient invalidation.
+	 */
+	u8 revoking : 1;
 };
 
 static inline struct ib_umem_dmabuf *to_ib_umem_dmabuf(struct ib_umem *umem)

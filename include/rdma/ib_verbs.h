@@ -50,6 +50,7 @@
 #define IB_FW_VERSION_NAME_MAX	ETHTOOL_FWVERS_LEN
 
 struct ib_umem_odp;
+struct ib_umem_dmabuf;
 struct ib_uqp_object;
 struct ib_usrq_object;
 struct ib_uwq_object;
@@ -3103,6 +3104,25 @@ struct ib_device_ops {
 	 */
 	int (*umem_place)(struct ib_umem *umem);
 	void (*umem_unplace)(struct ib_umem *umem);
+	/*
+	 * umem_dmabuf_place / umem_dmabuf_unplace - dma-buf counterpart of
+	 * umem_place, also gated on ib_device.use_umem_placement.
+	 *
+	 * Unlike a VA umem, a dma-buf is DMA-mapped by its exporter, so the
+	 * core cannot hand placement the unmapped pages: umem_dmabuf_place()
+	 * is called *after* dma_buf_map_attachment() and may only re-point
+	 * sg_dma_address(). The core saves and restores the exporter's
+	 * original addresses around the call. Must self-unwind on failure.
+	 */
+	int (*umem_dmabuf_place)(struct ib_umem_dmabuf *umem_dmabuf);
+	/*
+	 * @final distinguishes a real teardown (the umem is going away) from
+	 * a transient invalidation (the exporter moved/evicted the buffer and
+	 * it may be mapped again). A driver that keeps per-mapping migration
+	 * state must preserve it across the latter.
+	 */
+	void (*umem_dmabuf_unplace)(struct ib_umem_dmabuf *umem_dmabuf,
+				    bool final);
 
 	/*
 	 * CRIU-restore variant of reg_user_mr_dmabuf. Sibling of
