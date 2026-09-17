@@ -38,45 +38,6 @@
 #include "en/txrx.h"
 #include "ipoib/ipoib.h"
 #include "en_accel/en_accel.h"
-
-/*
- * vfmig: allow the kernel TX path on a restored VF.
- *
- * Stage 1 dropped every skb from the kernel stack on a restored VF, on the
- * assumption that the SQ's MKEYs/UARs were stale after LOAD_VHCA_STATE. That
- * assumption predates the fixed per-VF IOVA arena. The arena now replays the
- * kernel's DMA buffers -- cmd ring, EQ/frag buffers, doorbell and coherent
- * pages -- at byte-identical destination IOVAs (a restore logs e.g.
- * "drift detection armed (replays: cmd_ring=1 fw_page=4 eq_buf=612
- * frag_buf=585 db_page=2 dma_coherent=41, total=1254)"), so an MKEY imported
- * with the VHCA state already refers to exactly the addresses the destination
- * driver uses. There is nothing to rebind.
- *
- * Measured on a restored VF (save -> unbind -> load -> bind) against a peer VF
- * on the same PF, with the peer moved into its own netns so the path is
- * vf -> eswitch -> vf and not the loopback short-circuit the kernel would
- * otherwise take between two local addresses (check with
- * "ip route get <peer> from <self>": it must name the VF, not lo). Interface
- * byte counters confirm the traffic actually left the device:
- *
- *   drop in force:  3 pings, 0 received, tx_bytes unchanged, tx_dropped 0 -> 6
- *   drop lifted:    5 pings, 5 received, 0% loss, tx_bytes +550, tx_dropped 0
- *   iperf3 TCP:     28.5 GBytes in 8s = 30.6 Gbit/s, tx_bytes +32.0 GB
- *
- * with no fault, hang or health-poll regression attributable to the change.
- *
- * The same comment claimed UMR-driven verbs were unsafe here. That is also
- * stale: mlx5_ib_restore_mr_dmabuf() posts a UMR WQE on dev->umrc.qp for
- * every restored GPU dma-buf MR and completes successfully on a restored VF.
- *
- * Keep the knob so the old behaviour can be reinstated without a rebuild if a
- * platform is found where the arena replay does not hold.
- */
-static bool vfmig_restored_tx_enable = true;
-module_param_named(vfmig_restored_tx_enable, vfmig_restored_tx_enable, bool, 0644);
-MODULE_PARM_DESC(vfmig_restored_tx_enable,
-		 "vfmig: allow kernel-stack TX on a restored VF. Default Y; set N to reinstate the old Stage-1 blanket drop as an emergency fallback.");
-
 #include "en_accel/ipsec_rxtx.h"
 #include "en_accel/psp_rxtx.h"
 #include "en_accel/macsec.h"
@@ -744,10 +705,9 @@ netdev_tx_t mlx5e_xmit(struct sk_buff *skb, struct net_device *dev)
 	 * rebinding) or import the source's MKEYs from FW so the SQ is
 	 * actually functional, after which this whole drop disappears.
 	 */
-	if (unlikely(mlx5_vf_is_restored(priv->mdev)) &&
-	    !READ_ONCE(vfmig_restored_tx_enable)) {
+	if (unlikely(mlx5_vf_is_restored(priv->mdev))) {
 		netdev_warn_once(dev,
-				 "vfmig: kernel TX disabled on restored VF by mlx5_core.vfmig_restored_tx_enable=N\n");
+				 "vfmig: TX disabled on restored VF (Stage 1: kernel MKEYs/UARs not rebound; UMR-driven verbs e.g. reg_mr are also unsafe and may hang)\n");
 		dev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
