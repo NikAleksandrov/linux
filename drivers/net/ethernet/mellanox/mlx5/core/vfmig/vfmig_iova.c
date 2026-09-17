@@ -85,6 +85,17 @@ struct vfmig_iova_page {
 	bool		 awaiting_bind;
 
 	/*
+	 * @linked: this entry currently owns an arena mapping -- either the
+	 * shared zero page installed with an awaiting_bind placeholder, or the
+	 * caller's real pages after a bind. Kept distinct from @awaiting_bind
+	 * so teardown can ask "is there a PTE to unlink?" rather than trying to
+	 * infer it from the bind state. Invariant: an external USER_PAGE entry
+	 * is @linked from install to destroy, so its window is never an absent
+	 * PTE that a restored FW object can fault on.
+	 */
+	bool		 linked;
+
+	/*
 	 * @user_index_node: link in dom->user_index, the (instance_key,
 	 * iova) secondary index. Populated only for external entries whose
 	 * @instance_key has a non-NONE kind byte (source-side retagged or
@@ -397,6 +408,7 @@ vfmig_iova_install_page_locked(struct vfmig_iova_domain *dom,
 			    len, DMA_BIDIRECTIONAL, 0);
 	if (err)
 		goto err_free_page;
+	p->linked = true;
 	err = dma_iova_sync(vfmig_dom_dev(dom), &dom->arena,
 			    vfmig_arena_off(dom, iova), len);
 	if (err) {
@@ -489,6 +501,7 @@ vfmig_iova_install_external_phys_locked(struct vfmig_iova_domain *dom,
 		return err;
 	}
 
+	p->linked = true;
 	vfmig_iova_insert_locked(dom, p);
 	*out_p = p;
 	return 0;
@@ -520,13 +533,94 @@ vfmig_iova_destroy_page_locked(struct vfmig_iova_domain *dom,
 	 * next allocation in the fresh domain then fails with -EADDRINUSE and
 	 * the VF cannot even bring its command ring up.
 	 */
-	if (unmap && !p->awaiting_bind)
+	if (unmap && p->linked)
 		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
 				vfmig_arena_off(dom, p->iova), p->len,
 				DMA_BIDIRECTIONAL, 0);
 	if (p->page)
 		__free_pages(p->page, get_order(p->len));
 	kfree(p);
+}
+
+/*
+ * Shared zero page used to keep an awaiting_bind USER_PAGE window *mapped*.
+ *
+ * A placeholder installed by vfmig_iova_replay_external() reserves an IOVA
+ * range and records the (kind, fw_id) identity, but used to install no IOMMU
+ * mapping at all. That left a hole: LOAD_VHCA_STATE restores FW objects (QPs,
+ * CQs) that already reference those user IOVAs, and the VF's datapath is
+ * resumed at bind -- long before userspace runs RESTORE_CQ/QP to bind the real
+ * pages. Any FW access in that window hit an absent PTE:
+ *
+ *   vfmig_iova: vf 0 arena ... USER_PAGE [0x21f200000, ...)
+ *   DMAR: [DMA Read NO_PASID] Request device [0000:4f:00.1]
+ *         fault addr 0x21f604000 [fault reason 0x71]
+ *         SM: Present bit in first-level paging entry is clear
+ *
+ * (0x21f604000 is USER_PAGE + 0x404000, i.e. just past a 4 MB MR -- the next
+ * user object's buffer.) With kernel TX also enabled on the restored VF this
+ * escalated into a DMA-write storm, a TX timeout, poll_health "Fatal error 3"
+ * and a CPU soft lockup that wedged the host.
+ *
+ * Keep the window mapped to a shared read-only-ish zero page instead, so a
+ * premature FW read returns zeros and a premature write lands somewhere
+ * harmless, and swap in the real physical pages when the bind arrives. The
+ * invariant is: from install to destroy, an external USER_PAGE entry always
+ * has an arena link -- @linked says so -- and is never an absent PTE.
+ */
+static struct page *vfmig_fill_page;
+
+static int vfmig_fill_page_get(void)
+{
+	struct page *pg;
+
+	if (READ_ONCE(vfmig_fill_page))
+		return 0;
+	pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!pg)
+		return -ENOMEM;
+	if (cmpxchg(&vfmig_fill_page, NULL, pg) != NULL)
+		__free_page(pg);	/* lost the race, someone else installed */
+	return 0;
+}
+
+/*
+ * dom->lock held. Map [iova, iova+len) onto the shared zero page, one granule
+ * at a time (dma_iova_link() maps a contiguous physical range, and we want the
+ * same page repeated). Unwinds itself on partial failure.
+ */
+static int vfmig_iova_link_fill_locked(struct vfmig_iova_domain *dom,
+				       u64 iova, size_t len)
+{
+	phys_addr_t fill_phys;
+	size_t done = 0;
+	int err;
+
+	err = vfmig_fill_page_get();
+	if (err)
+		return err;
+	fill_phys = page_to_phys(vfmig_fill_page);
+
+	while (done < len) {
+		err = dma_iova_link(vfmig_dom_dev(dom), &dom->arena, fill_phys,
+				    vfmig_arena_off(dom, iova + done),
+				    VFMIG_IOVA_GRANULE, DMA_BIDIRECTIONAL, 0);
+		if (err)
+			goto err_unwind;
+		done += VFMIG_IOVA_GRANULE;
+	}
+	err = dma_iova_sync(vfmig_dom_dev(dom), &dom->arena,
+			    vfmig_arena_off(dom, iova), len);
+	if (err)
+		goto err_unwind;
+	return 0;
+
+err_unwind:
+	if (done)
+		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
+				vfmig_arena_off(dom, iova), done,
+				DMA_BIDIRECTIONAL, 0);
+	return err;
 }
 
 /* -------- transient arena ----------------------------------------------- */
@@ -1306,6 +1400,19 @@ vfmig_iova_install_external_placeholder_locked(struct vfmig_iova_domain *dom,
 		return err;
 	}
 
+	/*
+	 * Back the reserved window with the shared zero page so it is present
+	 * in the IOMMU from the moment it exists. See vfmig_fill_page.
+	 */
+	err = vfmig_iova_link_fill_locked(dom, iova, len);
+	if (err) {
+		if (!RB_EMPTY_NODE(&p->user_index_node))
+			rb_erase(&p->user_index_node, &dom->user_index);
+		kfree(p);
+		return err;
+	}
+	p->linked = true;
+
 	vfmig_iova_insert_locked(dom, p);
 	*out_p = p;
 	return 0;
@@ -1402,6 +1509,14 @@ static void vfmig_iova_user_page_demote_locked(struct vfmig_iova_domain *dom,
 	dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
 			vfmig_arena_off(dom, p->iova), p->len,
 			DMA_BIDIRECTIONAL, 0);
+	p->linked = false;
+	/*
+	 * Put the shared zero page back so the window stays present while the
+	 * entry waits to be re-bound; a dma-buf can be invalidated while the
+	 * NIC still has the old address in a descriptor.
+	 */
+	if (!vfmig_iova_link_fill_locked(dom, p->iova, p->len))
+		p->linked = true;
 	p->awaiting_bind = true;
 }
 
@@ -1792,6 +1907,25 @@ int vfmig_iova_bind_user_object(struct vfmig_iova_domain *dom,
 	 */
 	iova_start = head->iova;
 	iova_cur   = iova_start;
+
+	/*
+	 * Each sibling placeholder is currently mapped to the shared zero page
+	 * (see vfmig_fill_page) so its window is never an absent PTE. Drop
+	 * those mappings before linking the caller's real pages over the same
+	 * IOVAs -- dma_iova_link() onto an already-mapped range returns
+	 * -EADDRINUSE, which surfaces as
+	 *   RDMA: RESTORE_CQ(target_handle=..., ...) failed: -98
+	 */
+	for (sib = head; sib;
+	     sib = vfmig_iova_user_index_next_sibling_locked(sib)) {
+		if (!sib->linked)
+			continue;
+		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
+				vfmig_arena_off(dom, sib->iova), sib->len,
+				DMA_BIDIRECTIONAL, 0);
+		sib->linked = false;
+	}
+
 	for_each_sgtable_sg(sgt, sg, i) {
 		phys_addr_t phys = page_to_phys(sg_page(sg)) + sg->offset;
 
@@ -1829,8 +1963,10 @@ int vfmig_iova_bind_user_object(struct vfmig_iova_domain *dom,
 	 * (one per uobject), not pages.
 	 */
 	for (sib = head; sib;
-	     sib = vfmig_iova_user_index_next_sibling_locked(sib))
+	     sib = vfmig_iova_user_index_next_sibling_locked(sib)) {
 		sib->awaiting_bind = false;
+		sib->linked = true;
+	}
 	atomic_long_inc(&dom->awaiting_bind_hits);
 	err = 0;
 
@@ -1932,6 +2068,17 @@ int vfmig_iova_bind_user_mmio_phys(struct vfmig_iova_domain *dom, u8 kind,
 		goto out_unlock;
 	}
 
+	/*
+	 * The placeholder is mapped to the shared zero page; drop that before
+	 * linking the caller's real pages at the same IOVA.
+	 */
+	if (placeholder->linked) {
+		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
+				vfmig_arena_off(dom, placeholder->iova),
+				placeholder->len, DMA_BIDIRECTIONAL, 0);
+		placeholder->linked = false;
+	}
+
 	err = dma_iova_link(vfmig_dom_dev(dom), &dom->arena, phys,
 			    vfmig_arena_off(dom, placeholder->iova),
 			    placeholder->len, DMA_BIDIRECTIONAL, 0);
@@ -1948,6 +2095,7 @@ int vfmig_iova_bind_user_mmio_phys(struct vfmig_iova_domain *dom, u8 kind,
 		goto out_unlock;
 	}
 
+	placeholder->linked = true;
 	placeholder->awaiting_bind = false;
 	atomic_long_inc(&dom->awaiting_bind_hits);
 	*iova_out = placeholder->iova;
