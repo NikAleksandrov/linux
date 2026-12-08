@@ -85,6 +85,7 @@ static const char * const attach_loc_strings[] = {
 	[BPF_TCX_EGRESS]		= "tcx/egress",
 	[BPF_NETKIT_PRIMARY]		= "netkit/primary",
 	[BPF_NETKIT_PEER]		= "netkit/peer",
+	[BPF_XDP_INGRESS]		= "xdp_ingress",
 };
 
 const size_t net_attach_type_size = ARRAY_SIZE(attach_type_strings);
@@ -461,6 +462,15 @@ out:
 	return ret;
 }
 
+static void __show_dev_tc_bpf_link_flag(__u32 flag)
+{
+	if (!json_output && flag == BPF_F_CHAIN_ON_PASS) {
+		NET_DUMP_STR_ONLY("chain_on_pass");
+		return;
+	}
+	NET_DUMP_UINT_ONLY(flag);
+}
+
 static void __show_dev_tc_bpf(const struct ip_devname_ifindex *dev,
 			      const enum bpf_attach_type loc)
 {
@@ -505,7 +515,7 @@ static void __show_dev_tc_bpf(const struct ip_devname_ifindex *dev,
 				for (j = 0; link_flags[i] && j < 32; j++) {
 					if (!(link_flags[i] & (1U << j)))
 						continue;
-					NET_DUMP_UINT_ONLY(1U << j);
+					__show_dev_tc_bpf_link_flag(1U << j);
 				}
 				NET_END_ARRAY("");
 			}
@@ -967,6 +977,12 @@ static int do_show(int argc, char **argv)
 	NET_END_ARRAY("\n");
 
 	if (!ret) {
+		NET_START_ARRAY("xdp_multi", "%s:\n");
+		for (i = 0; i < dev_array.used_len; i++)
+			__show_dev_tc_bpf(&dev_array.devices[i],
+					  BPF_XDP_INGRESS);
+		NET_END_ARRAY("\n");
+
 		NET_START_ARRAY("tc", "%s:\n");
 		for (i = 0; i < dev_array.used_len; i++) {
 			show_dev_tc_bpf(&dev_array.devices[i]);

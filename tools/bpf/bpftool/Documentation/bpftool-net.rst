@@ -50,13 +50,19 @@ bpftool net { show | list } [ dev *NAME* ]
     tools, e.g., iproute2.
 
     The current output will start with all xdp program attachments, followed by
-    all tcx, netkit, then tc class/qdisc bpf program attachments, then
-    flow_dissector and finally netfilter programs. Both xdp programs and
-    tcx/netkit/tc programs are ordered based on ifindex number. If multiple bpf
-    programs attached to the same networking device through **tc**, the order
-    will be first all bpf programs attached to tcx, netkit, then tc classes,
-    then all bpf programs attached to non clsact qdiscs, and finally all bpf
-    programs attached to root and clsact qdisc.
+    xdp multi attachments, all tcx, netkit, then tc class/qdisc bpf program
+    attachments, then flow_dissector and finally netfilter programs. Both xdp
+    programs and tcx/netkit/tc programs are ordered based on ifindex number. If
+    multiple bpf programs attached to the same networking device through **tc**,
+    the order will be first all bpf programs attached to tcx, netkit, then tc
+    classes, then all bpf programs attached to non clsact qdiscs, and finally
+    all bpf programs attached to root and clsact qdisc.
+
+    XDP multi attachments are listed in execution order. A legacy program that
+    runs after them is shown in the xdp section. Multi links attached with
+    **BPF_F_CHAIN_ON_PASS**, whose **XDP_PASS** continues the chain, show
+    **chain_on_pass** in their link flags in plain output and the flag value
+    in JSON output.
 
 bpftool net attach *ATTACH_TYPE* *PROG* dev *NAME* [ overwrite | prepend ]
     Attach bpf program *PROG* to network interface *NAME* with type specified
@@ -100,6 +106,10 @@ EXAMPLES
       xdp:
       eth0(2) driver id 198
 
+      xdp_multi:
+      eth0(2) xdp_ingress xdp_ddos prog_id 201 link_id 7
+      eth0(2) xdp_ingress xdp_lb prog_id 202 link_id 8 link_flags chain_on_pass
+
       tc:
       eth0(2) htb name prefix_matcher.o:[cls_prefix_matcher_htb] id 111727 act []
       eth0(2) clsact/ingress fbflow_icmp id 130246 act []
@@ -118,6 +128,26 @@ EXAMPLES
                     "ifindex": 2,
                     "mode": "driver",
                     "id": 198
+                }
+            ],
+            "xdp_multi": [{
+                    "devname": "eth0",
+                    "ifindex": 2,
+                    "kind": "xdp_ingress",
+                    "name": "xdp_ddos",
+                    "prog_id": 201,
+                    "prog_flags": [],
+                    "link_id": 7,
+                    "link_flags": []
+                },{
+                    "devname": "eth0",
+                    "ifindex": 2,
+                    "kind": "xdp_ingress",
+                    "name": "xdp_lb",
+                    "prog_id": 202,
+                    "prog_flags": [],
+                    "link_id": 8,
+                    "link_flags": [128]
                 }
             ],
             "tc": [{
