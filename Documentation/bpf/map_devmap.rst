@@ -39,11 +39,11 @@ Redirect the packet to the endpoint referenced by ``map`` at index ``key``.
 For ``BPF_MAP_TYPE_DEVMAP`` and ``BPF_MAP_TYPE_DEVMAP_HASH`` this map contains
 references to net devices (for forwarding packets through other ports).
 
-The lower two bits of *flags* are used as the return code if the map lookup
+The lower three bits of *flags* are used as the return code if the map lookup
 fails. This is so that the return value can be one of the XDP program return
-codes up to ``XDP_TX``, as chosen by the caller. The higher bits of ``flags``
-can be set to ``BPF_F_BROADCAST`` or ``BPF_F_EXCLUDE_INGRESS`` as defined
-below.
+codes up to ``XDP_TX``, or ``XDP_NEXT``, as chosen by the caller. The higher
+bits of ``flags`` can be set to ``BPF_F_BROADCAST`` or
+``BPF_F_EXCLUDE_INGRESS`` as defined below.
 
 With ``BPF_F_BROADCAST`` the packet will be broadcast to all the interfaces
 in the map, with ``BPF_F_EXCLUDE_INGRESS`` the ingress interface will be excluded
@@ -54,7 +54,7 @@ from the broadcast.
     - The broadcast feature can also be used to implement multicast forwarding:
       simply create multiple DEVMAPs, each one corresponding to a single multicast group.
 
-This helper will return ``XDP_REDIRECT`` on success, or the value of the two
+This helper will return ``XDP_REDIRECT`` on success, or the value of the three
 lower bits of the ``flags`` argument if the map lookup fails.
 
 More information about redirection can be found :doc:`redirect`

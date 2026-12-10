@@ -39,9 +39,9 @@ bpf_redirect_map()
 Redirect the packet to the endpoint referenced by ``map`` at index ``key``.
 For ``BPF_MAP_TYPE_CPUMAP`` this map contains references to CPUs.
 
-The lower two bits of ``flags`` are used as the return code if the map lookup
+The lower three bits of ``flags`` are used as the return code if the map lookup
 fails. This is so that the return value can be one of the XDP program return
-codes up to ``XDP_TX``, as chosen by the caller.
+codes up to ``XDP_TX``, or ``XDP_NEXT``, as chosen by the caller.
 
 User space
 ----------
