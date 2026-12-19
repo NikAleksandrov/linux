@@ -377,6 +377,103 @@ fail:
 	SYS_NOFAIL("ip link del xp0");
 }
 
+static void check_link_flags(struct xdp_multi_env *env, __u32 count,
+			     const __u32 *want)
+{
+	__u32 prog_ids[8] = {}, link_flags[8] = {};
+	LIBBPF_OPTS(bpf_prog_query_opts, opts,
+		    .prog_ids = prog_ids,
+		    .link_attach_flags = link_flags,
+		    .count = ARRAY_SIZE(prog_ids));
+	__u32 i;
+
+	if (!ASSERT_OK(bpf_prog_query_opts(env->ifindex, BPF_XDP_INGRESS,
+					   &opts), "query flags"))
+		return;
+	if (!ASSERT_EQ(opts.count, count, "query flags count"))
+		return;
+	for (i = 0; i < count; i++)
+		ASSERT_EQ(link_flags[i], want[i], "link flags");
+}
+
+static void test_chain_on_pass(struct xdp_multi_env *env)
+{
+	LIBBPF_OPTS(bpf_tcx_opts, tcx_opts,
+		    .flags = BPF_F_AFTER | BPF_F_CHAIN_ON_PASS);
+	struct bpf_link *link_a = NULL, *link_b = NULL, *link_c = NULL;
+	struct test_xdp_multi *skel = env->skel;
+	__u64 a_hits, l_hits;
+	struct bpf_link *tc;
+	__u32 flags[3];
+	int err;
+
+	skel->bss->verdict[0] = XDP_PASS;
+	skel->bss->verdict[1] = XDP_PASS;
+	skel->bss->verdict[2] = XDP_NEXT;
+	skel->bss->verdict[3] = XDP_PASS;
+
+	link_a = attach(env, skel->progs.xdp_a, env->ifindex,
+			BPF_F_CHAIN_ON_PASS, 0, 0);
+	if (!ASSERT_OK_PTR(link_a, "chain on pass link"))
+		goto out;
+	link_b = attach(env, skel->progs.xdp_b, env->ifindex, 0, 0, 0);
+	if (!ASSERT_OK_PTR(link_b, "link b"))
+		goto out;
+	flags[0] = BPF_F_CHAIN_ON_PASS;
+	flags[1] = 0;
+	check_link_flags(env, 2, flags);
+	a_hits = skel->bss->hits[0];
+	expect_run(env, TEST_LEN, 1, true);
+	ASSERT_EQ(skel->bss->hits[0], a_hits + 1, "pass continued");
+
+	link_c = attach(env, skel->progs.xdp_c, env->ifindex,
+			BPF_F_BEFORE | BPF_F_LINK, bpf_link__fd(link_a), 0);
+	if (!ASSERT_OK_PTR(link_c, "link c"))
+		goto out;
+	flags[0] = 0;
+	flags[1] = BPF_F_CHAIN_ON_PASS;
+	flags[2] = 0;
+	check_link_flags(env, 3, flags);
+	expect_run(env, TEST_LEN, 1, true);
+
+	skel->bss->verdict[2] = XDP_PASS;
+	a_hits = skel->bss->hits[0];
+	expect_run(env, TEST_LEN, 2, true);
+	ASSERT_EQ(skel->bss->hits[0], a_hits, "pass without flag ends chain");
+	skel->bss->verdict[2] = XDP_NEXT;
+
+	if (!ASSERT_OK(bpf_link__update_program(link_a, skel->progs.xdp_legacy),
+		       "update chain on pass link"))
+		goto out;
+	check_link_flags(env, 3, flags);
+	l_hits = skel->bss->hits[3];
+	expect_run(env, TEST_LEN, 1, true);
+	ASSERT_EQ(skel->bss->hits[3], l_hits + 1, "updated link continues");
+
+	bpf_link__destroy(link_c);
+	link_c = NULL;
+	flags[0] = BPF_F_CHAIN_ON_PASS;
+	flags[1] = 0;
+	check_link_flags(env, 2, flags);
+
+	bpf_link__destroy(link_b);
+	link_b = NULL;
+	expect_run(env, TEST_LEN, 3, true);
+
+	tc = bpf_program__attach_tcx(skel->progs.tc_count, env->ifindex,
+				     &tcx_opts);
+	err = errno;
+	if (!ASSERT_ERR_PTR(tc, "tcx chain on pass")) {
+		bpf_link__destroy(tc);
+		goto out;
+	}
+	ASSERT_EQ(err, EINVAL, "tcx chain on pass errno");
+out:
+	bpf_link__destroy(link_c);
+	bpf_link__destroy(link_b);
+	bpf_link__destroy(link_a);
+}
+
 static void test_frags(struct xdp_multi_env *env)
 {
 	int mtu = min(2 * getpagesize(), (int)ETH_MAX_MTU);
@@ -468,6 +565,7 @@ void test_xdp_multi(void)
 		if (!env_init(&env, modes[i])) {
 			test_chain(&env);
 			test_redirect(&env);
+			test_chain_on_pass(&env);
 			test_unregister(&env);
 		}
 		env_fini(&env);
