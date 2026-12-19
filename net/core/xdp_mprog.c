@@ -44,8 +44,11 @@ static unsigned int xdp_mprog_run(const void *ctx, const struct bpf_insn *insns)
 	entry = rcu_dereference_check(chain->entry, rcu_read_lock_bh_held());
 	bpf_mprog_foreach_prog(entry, fp, prog) {
 		act = __bpf_prog_run(prog, ctx, BPF_DISPATCHER_FUNC(xdp));
-		if (act != XDP_NEXT)
-			return act;
+		if (act == XDP_NEXT ||
+		    (act == XDP_PASS &&
+		     entry->chain_on_pass & BIT_ULL(fp - entry->fp_items)))
+			continue;
+		return act;
 	}
 	prog = rcu_dereference_check(chain->legacy, rcu_read_lock_bh_held());
 	if (prog)
@@ -240,7 +243,8 @@ int xdp_mprog_attach_link(struct net_device *dev, struct bpf_xdp_link *link,
 			       "Underlying driver does not support XDP in native mode");
 		return -EOPNOTSUPP;
 	}
-	if (flags & ~(BPF_F_BEFORE | BPF_F_AFTER | BPF_F_ID | BPF_F_LINK)) {
+	if (flags & ~(BPF_F_BEFORE | BPF_F_AFTER | BPF_F_ID | BPF_F_LINK |
+		      BPF_F_CHAIN_ON_PASS)) {
 		NL_SET_ERR_MSG(extack, "Invalid flags for XDP multi link");
 		return -EINVAL;
 	}

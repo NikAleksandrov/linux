@@ -142,6 +142,7 @@ struct bpf_mprog_cp {
 
 struct bpf_mprog_entry {
 	struct bpf_mprog_fp fp_items[BPF_MPROG_MAX];
+	u64 chain_on_pass;
 	struct bpf_mprog_bundle *parent;
 };
 
@@ -185,6 +186,7 @@ static inline void bpf_mprog_bundle_init(struct bpf_mprog_bundle *bundle)
 	BUILD_BUG_ON(sizeof(bundle->a.fp_items[0]) > sizeof(u64));
 	BUILD_BUG_ON(ARRAY_SIZE(bundle->a.fp_items) !=
 		     ARRAY_SIZE(bundle->cp_items));
+	BUILD_BUG_ON(BITS_PER_TYPE(bundle->a.chain_on_pass) < BPF_MPROG_MAX);
 
 	memset(bundle, 0, sizeof(*bundle));
 	atomic64_set(&bundle->revision, 1);
@@ -271,11 +273,13 @@ static inline void bpf_mprog_entry_copy(struct bpf_mprog_entry *dst,
 					struct bpf_mprog_entry *src)
 {
 	memcpy(dst->fp_items, src->fp_items, sizeof(src->fp_items));
+	dst->chain_on_pass = src->chain_on_pass;
 }
 
 static inline void bpf_mprog_entry_clear(struct bpf_mprog_entry *dst)
 {
 	memset(dst->fp_items, 0, sizeof(dst->fp_items));
+	dst->chain_on_pass = 0;
 }
 
 static inline void bpf_mprog_clear_all(struct bpf_mprog_entry *entry,
@@ -292,6 +296,7 @@ static inline void bpf_mprog_clear_all(struct bpf_mprog_entry *entry,
 static inline void bpf_mprog_entry_grow(struct bpf_mprog_entry *entry, int idx)
 {
 	int total = bpf_mprog_total(entry);
+	u64 low = BIT_ULL(idx) - 1;
 
 	memmove(entry->fp_items + idx + 1,
 		entry->fp_items + idx,
@@ -300,6 +305,9 @@ static inline void bpf_mprog_entry_grow(struct bpf_mprog_entry *entry, int idx)
 	memmove(entry->parent->cp_items + idx + 1,
 		entry->parent->cp_items + idx,
 		(total - idx) * sizeof(struct bpf_mprog_cp));
+
+	entry->chain_on_pass = (entry->chain_on_pass & low) |
+			       ((entry->chain_on_pass & ~low) << 1);
 }
 
 static inline void bpf_mprog_entry_shrink(struct bpf_mprog_entry *entry, int idx)
@@ -308,6 +316,7 @@ static inline void bpf_mprog_entry_shrink(struct bpf_mprog_entry *entry, int idx
 	 * entry is copied at the end.
 	 */
 	int total = ARRAY_SIZE(entry->fp_items);
+	u64 low = BIT_ULL(idx) - 1;
 
 	memmove(entry->fp_items + idx,
 		entry->fp_items + idx + 1,
@@ -316,6 +325,9 @@ static inline void bpf_mprog_entry_shrink(struct bpf_mprog_entry *entry, int idx
 	memmove(entry->parent->cp_items + idx,
 		entry->parent->cp_items + idx + 1,
 		(total - idx - 1) * sizeof(struct bpf_mprog_cp));
+
+	entry->chain_on_pass = (entry->chain_on_pass & low) |
+			       ((entry->chain_on_pass >> 1) & ~low);
 }
 
 static inline void bpf_mprog_read(struct bpf_mprog_entry *entry, u32 idx,

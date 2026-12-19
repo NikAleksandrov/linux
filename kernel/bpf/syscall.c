@@ -6234,8 +6234,10 @@ static int link_create(union bpf_attr *attr, bpfptr_t uattr, struct bpf_common_a
 		ret = bpf_xdp_link_attach(attr, prog, &extack);
 		break;
 	case BPF_PROG_TYPE_SCHED_CLS:
-		if (attr->link_create.attach_type == BPF_TCX_INGRESS ||
-		    attr->link_create.attach_type == BPF_TCX_EGRESS)
+		if (attr->link_create.flags & BPF_F_CHAIN_ON_PASS)
+			ret = -EINVAL;
+		else if (attr->link_create.attach_type == BPF_TCX_INGRESS ||
+			 attr->link_create.attach_type == BPF_TCX_EGRESS)
 			ret = tcx_link_attach(attr, prog);
 		else
 			ret = netkit_link_attach(attr, prog);

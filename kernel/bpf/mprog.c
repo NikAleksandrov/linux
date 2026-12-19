@@ -143,6 +143,8 @@ static int bpf_mprog_insert(struct bpf_mprog_entry *entry,
 insert:
 	bpf_mprog_read(peer, idx, &fp, &cp);
 	bpf_mprog_write(fp, cp, ntuple);
+	if (flags & BPF_F_CHAIN_ON_PASS)
+		peer->chain_on_pass |= BIT_ULL(idx);
 	bpf_mprog_inc(peer);
 	*entry_new = peer;
 	return 0;
@@ -274,12 +276,12 @@ int bpf_mprog_attach(struct bpf_mprog_entry *entry,
 		idx = tidx;
 	}
 	if (idx < -1) {
-		if (rtuple.prog || flags) {
+		if (rtuple.prog || (flags & ~BPF_F_CHAIN_ON_PASS)) {
 			ret = -EINVAL;
 			goto out;
 		}
 		idx = bpf_mprog_total(entry);
-		flags = BPF_F_AFTER;
+		flags |= BPF_F_AFTER;
 	}
 	if (idx >= bpf_mprog_max()) {
 		ret = -ERANGE;
@@ -403,6 +405,7 @@ int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
 	const u32 flags = 0;
 	u32 id, count = 0;
 	u64 revision = 1;
+	u32 link_flags;
 	int i, ret = 0;
 
 	if (attr->query.query_flags || attr->query.attach_flags)
@@ -442,8 +445,11 @@ int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
 		if (ulink_id &&
 		    copy_to_user(ulink_id + i, &id, sizeof(id)))
 			return -EFAULT;
+		link_flags = entry->chain_on_pass & BIT_ULL(i) ?
+			     BPF_F_CHAIN_ON_PASS : 0;
 		if (ulink_flags &&
-		    copy_to_user(ulink_flags + i, &flags, sizeof(flags)))
+		    copy_to_user(ulink_flags + i, &link_flags,
+				 sizeof(link_flags)))
 			return -EFAULT;
 		if (i + 1 == count)
 			break;
